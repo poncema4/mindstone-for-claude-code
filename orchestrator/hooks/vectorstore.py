@@ -297,21 +297,15 @@ class VectorStore:
         # Pull a larger candidate set if MMR is requested.
         want = k * 3 if mmr else k
 
-        # sqlite-vec applies `k` to the KNN over the ENTIRE index. The
-        # `source_type` predicate is therefore a POST-filter on whatever those
-        # rows happen to be, not a constraint on the search.
+        # sqlite-vec applies `k` to the KNN over the ENTIRE index, so a filter on
+        # the joined `source_type` only sees whatever those rows happen to be. A
+        # type that is a small slice of the store is crowded out: on a 17,758-chunk
+        # store with 568 memory chunks, a k=4 memory query returned 0 rows.
         #
-        # When the requested types are a small slice of the store this silently
-        # under-returns. Measured on a 17,758-chunk store where memory is 568
-        # chunks (3.2%): a k=4 memory query returned 0 rows, k=8 returned 3,
-        # k=200 returned 40 — with an identical top similarity (0.531) at every
-        # depth. The correct answer was always reachable; it was crowded out of
-        # the KNN by transcript chunks before the filter ever ran, and nothing
-        # anywhere reported a degraded result.
-        #
-        # So: escalate the KNN depth until enough rows survive the filter, or
-        # until the whole index has been scanned. LIMIT bounds the result set so
-        # escalating depth cannot balloon the rows we materialise.
+        # So the types constrain the KNN itself, through the rowids it may return:
+        # one scan gives the nearest rows of those types. SQLite older than 3.38
+        # can't hand that list to sqlite-vec and filters afterwards, so when fewer
+        # rows come back than exist, the KNN depth is escalated.
         select_cols = """
                 SELECT c.chunk_id, c.source_type, c.source_path, c.start_line, c.end_line,
                        c.text, c.metadata_json, vc.distance, vc.rowid
@@ -320,8 +314,9 @@ class VectorStore:
                 WHERE vc.embedding MATCH ? AND k = ?
         """
         if source_types:
+            of_types = f"source_type IN ({','.join('?' * len(source_types))})"
             sql = (select_cols
-                   + f"AND c.source_type IN ({','.join('?' * len(source_types))})\n"
+                   + f"AND vc.rowid IN (SELECT rowid FROM chunks WHERE {of_types})\n"
                    + "                ORDER BY vc.distance LIMIT ?")
             extra: list = list(source_types)
         else:
@@ -333,6 +328,9 @@ class VectorStore:
         # It is a hard limit in the extension, not a tunable, so the escalation
         # ladder has to stop here even when the index is larger.
         ceiling = min(total, MAX_KNN_K)
+        available = conn.execute(
+            f"SELECT COUNT(*) FROM chunks WHERE {of_types}", extra
+        ).fetchone()[0] if source_types else total
 
         depth = max(min(want, ceiling), 1)
         rows = []
@@ -340,14 +338,14 @@ class VectorStore:
         while True:
             rows = conn.execute(sql, [blob, depth, *extra, want]).fetchall()
             # Without a type filter the KNN result IS the answer — never escalate.
-            if not source_types or len(rows) >= want or depth >= ceiling:
+            if not source_types or len(rows) >= min(want, available) or depth >= ceiling:
                 break
             depth = min(max(depth * 4, 1), ceiling)
             escalations += 1
 
         # Observability: a caller that cares whether recall was degraded can ask.
-        # `exhausted` means the index was scanned end to end and still could not
-        # supply `want` rows — that is a genuine "there is not enough here",
+        # `exhausted` means the index was searched as far as it can be and still could
+        # not supply `want` rows — that is a genuine "there is not enough here",
         # which is a different statement from "the query found nothing".
         self.last_search_stats = {
             "requested": k,
@@ -356,11 +354,13 @@ class VectorStore:
             "knn_depth": depth,
             "escalations": escalations,
             "index_size": total,
-            "exhausted": bool(source_types) and len(rows) < want and depth >= ceiling,
+            "exhausted": bool(source_types) and len(rows) < want
+                         and (len(rows) >= available or depth >= ceiling),
             # True when the extension's k ceiling stopped us before the index did:
             # results are correct but may be incomplete, and that is worth saying
             # out loud rather than returning a short list as if it were the answer.
-            "knn_capped": bool(source_types) and len(rows) < want and ceiling == MAX_KNN_K < total,
+            "knn_capped": bool(source_types) and len(rows) < min(want, available)
+                          and ceiling == MAX_KNN_K < total,
         }
 
         candidates = []

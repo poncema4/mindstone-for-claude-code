@@ -51,6 +51,13 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   The transcripts aren't changed, and the snapshot keeps every old chunk.
 
 ### Fixed
+- **A search for one source type takes one pass over the index** (`orchestrator/hooks/vectorstore.py`).
+  `search()` filtered by type after the KNN, so a memory search on a store that is mostly transcript
+  chunks scanned the whole index again with a larger k, up to 5 more times, and still returned
+  nothing when more than 4096 other chunks were nearer. The types now limit which rows the KNN may
+  return. `last_search_stats` keeps its keys, and `knn_capped` is set only when more rows of the
+  type exist than were returned.
+  Thanks to @poncema4 for this fix.
 - **MS4CC installs on Windows (Git Bash).** `install.sh` stopped at once without `rsync`, which Git for
   Windows doesn't have, and `bootstrap.sh` could not have finished:
   - **Without rsync** the engine folders are mirrored with `cp` and swapped in by renames, so a folder
