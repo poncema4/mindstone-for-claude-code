@@ -58,7 +58,7 @@ def store(tmp_path, monkeypatch):
         monkeypatch.setattr(ss, "MEMORY_DIR", mem)
         monkeypatch.setattr(ss, "HANDOFF_PATH", tmp_path / "transcripts" / ".handoff.md")
         monkeypatch.setattr(ss, "PAGE_SHARE_DIR", tmp_path / "share")
-        monkeypatch.setattr(ss, "kick_deferred_embed", lambda session_id: None)
+        monkeypatch.setattr(ss, "kick_deferred_embed", lambda hook_input: None)
 
     def run(argv, session="s-1", source="startup"):
         monkeypatch.setattr(ss, "PAGE_BUDGET", None)

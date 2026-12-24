@@ -72,7 +72,19 @@ def test_two_sessions_each_embed_their_own_archive(install):
     assert embedded == [f"{ONE}.jsonl", f"{TWO}.jsonl"]
     _archive(transcripts, f"{ONE}.jsonl", 5)  # the other session is the newest now
     assert compact(session_id=TWO)[0][-1] == f"{TWO}.jsonl"
-    assert f"{ONE}.jsonl (this session's archive)" in log
+    assert f"{ONE}.jsonl (this session's archive, by session_id)" in log
+
+
+def test_the_archive_is_looked_up_as_pre_compact_names_it(install):
+    transcripts, compact = install
+    _archive(transcripts, f"{ONE}.jsonl", 20)
+    _archive(transcripts, f"{TWO}.jsonl", 10)
+    embedded, log = compact(session_id=TWO, transcript_path=f"/projects/p/{ONE}.jsonl")
+    assert embedded == [f"{ONE}.jsonl"] and "(this session's archive, by transcript_path)" in log
+    (transcripts / f"{ONE}.jsonl").unlink()
+    _archive(transcripts, "33333333-cccc-4ccc-8ccc-333333333333.jsonl", 0)
+    embedded, log = compact(session_id=TWO, transcript_path=f"/projects/p/{ONE}.jsonl")
+    assert embedded[-1] == f"{TWO}.jsonl" and "(this session's archive, by session_id)" in log
 
 
 @pytest.mark.parametrize("hook_input, why", [
@@ -80,6 +92,9 @@ def test_two_sessions_each_embed_their_own_archive(install):
     ({}, "no usable session id"),
     ({"session_id": f"../{ONE}"}, "no usable session id"),
     ({"session_id": "recall_usage"}, "no usable session id"),
+    ({"transcript_path": "/projects/p/recall_usage.jsonl"}, "no usable session id"),
+    ({"transcript_path": f"/projects/p/{TWO}.jsonl"}, f"session {TWO} has no archive"),
+    ({"transcript_path": 7, "session_id": None}, "no usable session id"),
 ])
 def test_the_fallback_says_the_archive_is_not_this_sessions(install, hook_input, why):
     transcripts, compact = install
@@ -175,6 +190,40 @@ def test_an_unread_folder_does_not_count_as_the_first_time_missing(store, tmp_pa
     (tmp_path / "a.md").rename(memory / "feedback_a.md")  # half restored
     checkpoint()
     assert len(stored()) == 2
+
+
+@pytest.mark.parametrize("state", ["{", "", "null", "[]", "{}", '{"hit_scan_offsets": {}}', None])
+def test_without_the_last_checkpoints_state_nothing_is_pruned(store, tmp_path, state):
+    """The state is what tells a first miss from a second one."""
+    memory, checkpoint, stored = store
+    (memory / "feedback_a.md").unlink()
+    if state is None:
+        (tmp_path / "state.json").unlink()
+    else:
+        (tmp_path / "state.json").write_text(state, encoding="utf-8")
+    assert checkpoint()[4] == []
+    assert len(stored()) == 2
+    checkpoint()
+    assert stored() == {str(memory / "feedback_b.md")}
+
+
+def test_a_failed_prune_is_reported_and_retried(store, monkeypatch):
+    import sqlite3
+    memory, checkpoint, stored = store
+    (memory / "feedback_a.md").unlink()
+    checkpoint()
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, **k | {"timeout": 0.1}))
+    writer = connect(se.DB_PATH)
+    try:
+        writer.execute("BEGIN IMMEDIATE")  # another session is writing
+        errors = checkpoint()[4]
+    finally:
+        writer.close()
+    assert any("deleted memories" in e and "locked" in e for e in errors)
+    vec = {"chunks": 0, "truncated": 0, "failed": 0, "error": None}
+    assert se.not_indexed(vec, 0, errors)  # so the verdict is not OK
+    assert checkpoint()[4] == [] and stored() == {str(memory / "feedback_b.md")}
 
 
 def test_a_file_that_cannot_be_checked_keeps_its_chunks(store, monkeypatch):

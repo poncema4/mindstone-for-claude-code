@@ -1028,21 +1028,23 @@ def newest_session_archive(transcripts_dir: Path) -> Path | None:
     return archives[0] if archives else None
 
 
-def archive_to_embed(transcripts_dir: Path, session_id: str) -> tuple[Path | None, str]:
+def archive_to_embed(transcripts_dir: Path, hook_input: dict) -> tuple[Path | None, str]:
     """The archive of the session this hook runs for, or the newest one when that session has
-    none, and which of the two it is. Two sessions can share one install, so the newest archive
-    can be the other one's."""
-    if _SESSION_ARCHIVE.match(f"{session_id}.jsonl"):
-        own = transcripts_dir / f"{session_id}.jsonl"
-        if own.is_file():
-            return own, "this session's archive"
-        why = f"session {session_id} has no archive"
-    else:
-        why = "the hook got no usable session id"
+    none, and which of the two it is. PreCompact names an archive after transcript_path, so that
+    comes before session_id. Two sessions can share one install, so the newest archive can be the
+    other one's."""
+    why = "the hook got no usable session id"
+    for field, name in (("transcript_path", Path(str(hook_input.get("transcript_path") or "")).stem),
+                        ("session_id", str(hook_input.get("session_id") or ""))):
+        if _SESSION_ARCHIVE.match(f"{name}.jsonl"):
+            own = transcripts_dir / f"{name}.jsonl"
+            if own.is_file():
+                return own, f"this session's archive, by {field}"
+            why = f"session {name} has no archive"
     return newest_session_archive(transcripts_dir), f"the newest archive, {why}"
 
 
-def kick_deferred_embed(session_id: str = "") -> None:
+def kick_deferred_embed(hook_input: dict) -> None:
     """After a compaction, embed this session's ARCHIVED (pre-compaction)
     transcript in a detached background process — "embed after compact".
 
@@ -1056,7 +1058,7 @@ def kick_deferred_embed(session_id: str = "") -> None:
     swallowed — a failed embed must never block session start.
     """
     try:
-        archive, which = archive_to_embed(TRANSCRIPTS_DIR, session_id)
+        archive, which = archive_to_embed(TRANSCRIPTS_DIR, hook_input)
         if archive is None:
             return
         # index_transcript() takes a Path (it calls path.exists()/path.read_text());
@@ -2031,7 +2033,7 @@ def main():
     # /checkpoint + session_end path owns embedding, so kicking it here would be
     # redundant work on the critical path.
     if source == "compact" and (not page or page[0] == 1):
-        kick_deferred_embed(str(hook_input.get("session_id") or ""))  # once, not once per page
+        kick_deferred_embed(hook_input)  # once, not once per page
 
     if page:
         k, n = page

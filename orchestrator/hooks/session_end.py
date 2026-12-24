@@ -261,7 +261,8 @@ def _memory_body_hash(path: Path) -> str:
 
 def _load_index_state() -> dict:
     try:
-        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) else {}
     except Exception:
         return {}
 
@@ -370,6 +371,7 @@ def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
 
         idx = Indexer(store, embedder, verbose=False)
         state = _load_index_state()
+        known = set(state)  # the memories the last checkpoint saw
         files_reindexed = 0
         chunks_added = 0
         for p in sorted(MEMORY_DIR.glob("*.md")):
@@ -407,16 +409,18 @@ def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
 
         # Drop state entries for deleted memory files, and their chunks. A file that still had
         # an entry is missing for the first time: its chunks go at the next checkpoint, so a
-        # folder that is only briefly incomplete loses none.
-        known = set(state)
+        # folder that is only briefly incomplete loses none. When the last checkpoint's state is
+        # lost, a first miss can't be told from a second one, so nothing is pruned.
         live = {str(p) for p in MEMORY_DIR.glob("*.md")}
         if live:  # none at all means the folder could not be read, not that every memory is gone
             state = {k: v for k, v in state.items() if k in live}
         _save_index_state(state)
         try:
-            prune_deleted_memory_chunks(store, MEMORY_DIR, stored.keys() - known, live)
+            if known & live:
+                prune_deleted_memory_chunks(store, MEMORY_DIR, stored.keys() - known, live)
         except Exception as e:
             print(f"[session_end] Could not prune deleted memories' chunks ({e})", file=sys.stderr)
+            errors.append(f"chunks of deleted memories not removed: {(str(e) or type(e).__name__)[:200]}")
 
         return (
             files_reindexed,
