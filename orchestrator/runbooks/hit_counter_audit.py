@@ -83,9 +83,10 @@ def _self_test() -> int:
             (mem / f"{stem}.md").write_text(FM.format(stem=stem), encoding="utf-8", newline="\n")
 
         # Redirect the module at the temp store, restore afterwards.
-        orig_mem, orig_state = se.MEMORY_DIR, se.STATE_PATH
+        orig = se.MEMORY_DIR, se.STATE_PATH, se.HIT_OFFSETS_PATH
         se.MEMORY_DIR = mem
         se.STATE_PATH = tmp / "state.json"
+        se.HIT_OFFSETS_PATH = tmp / "offsets.json"
         try:
             transcript = tmp / "2026-01-01__test.jsonl"
 
@@ -149,9 +150,9 @@ def _self_test() -> int:
 
             # --- 7. The watermark advances even on an unproductive scan, so a quiet
             #        turn does not leave the window open to be re-counted later.
-            state = json.loads((tmp / "state.json").read_text(encoding="utf-8"))
+            offsets = json.loads(se.HIT_OFFSETS_PATH.read_text(encoding="utf-8"))
             ck("the watermark is persisted at EOF",
-               state["hit_scan_offsets"]["2026-01-01__test.jsonl"] == transcript.stat().st_size)
+               offsets["2026-01-01__test.jsonl"] == transcript.stat().st_size)
 
             # --- #96: the filter must anchor on RECORD SHAPE, not on tag text.
             #
@@ -193,9 +194,9 @@ def _self_test() -> int:
             torn.write_text(cite + "\n" + '{"type":"assistant","message":{"content":[{"typ', encoding="utf-8", newline="\n")
             before = hits("feedback_alpha_rule")
             se.auto_increment_hits(torn)
-            st = json.loads((tmp / "state.json").read_text(encoding="utf-8"))
+            offsets = json.loads(se.HIT_OFFSETS_PATH.read_text(encoding="utf-8"))
             ck("the watermark stops at the last COMPLETE record",
-               st["hit_scan_offsets"]["torn.jsonl"], len(cite) + 1)
+               offsets["torn.jsonl"], len(cite) + 1)
             ck("  and the complete record before it was still credited",
                hits("feedback_alpha_rule"), before + 1)
             # Completing the torn record must then credit it — not skip it.
@@ -206,7 +207,7 @@ def _self_test() -> int:
             ck("CONTROL the once-torn record is credited once it is complete",
                got, ["feedback_gamma_rule.md"])
         finally:
-            se.MEMORY_DIR, se.STATE_PATH = orig_mem, orig_state
+            se.MEMORY_DIR, se.STATE_PATH, se.HIT_OFFSETS_PATH = orig
 
     failed = [l for l, ok in checks if not ok]
     for label, ok in checks:
@@ -273,27 +274,27 @@ def _seed_watermarks() -> int:
     sys.path.insert(0, str(ORCHESTRATOR_DIR / "hooks"))
     import session_end as se
 
-    state = se._load_index_state()
-    offsets = state.setdefault("hit_scan_offsets", {})
     seeded, already = 0, 0
-    # Session transcripts only. `recall_usage.jsonl` also lives in this directory
-    # and is append-only log data that names memories constantly — 283 of 296 stems
-    # in one measurement — so anything that globs `*.jsonl` here and treats the
-    # result as a transcript acquires the single worst file in the tree to scan for
-    # citations. Cairn's note on #93; it was seeded harmlessly before, but the glob
-    # is the hazard, not the seeding.
-    for p in sorted((ORCHESTRATOR_DIR / "transcripts").glob("*.jsonl")):
-        if not _SESSION_JSONL.match(p.name):
-            print(f"  skipped {p.name}  (not a session transcript)")
-            continue
-        size = p.stat().st_size
-        if offsets.get(p.name) == size:
-            already += 1
-            continue
-        offsets[p.name] = size
-        seeded += 1
-        print(f"  seeded {p.name}  @ {size:,} bytes")
-    se._save_index_state(state)
+    with se.locked(se.HIT_OFFSETS_PATH):
+        offsets, _ = se.load_hit_offsets()
+        # Session transcripts only. `recall_usage.jsonl` also lives in this directory
+        # and is append-only log data that names memories constantly — 283 of 296 stems
+        # in one measurement — so anything that globs `*.jsonl` here and treats the
+        # result as a transcript acquires the single worst file in the tree to scan for
+        # citations. Cairn's note on #93; it was seeded harmlessly before, but the glob
+        # is the hazard, not the seeding.
+        for p in sorted((ORCHESTRATOR_DIR / "transcripts").glob("*.jsonl")):
+            if not _SESSION_JSONL.match(p.name):
+                print(f"  skipped {p.name}  (not a session transcript)")
+                continue
+            size = p.stat().st_size
+            if offsets.get(p.name) == size:
+                already += 1
+                continue
+            offsets[p.name] = size
+            seeded += 1
+            print(f"  seeded {p.name}  @ {size:,} bytes")
+        se.save_hit_offsets(offsets)
     print(f"\n{seeded} transcript(s) seeded, {already} already current.")
     print("Citations are now counted only from text written after this point.")
     return 0
