@@ -151,7 +151,7 @@ def _store(tmp_path, monkeypatch, identity_paras=11, handoff_paras=60, para=PARA
     monkeypatch.setattr(ss, "MEMORY_DIR", mem)
     monkeypatch.setattr(ss, "HANDOFF_PATH", tmp_path / "transcripts" / ".handoff.md")
     monkeypatch.setattr(ss, "PAGE_SHARE_DIR", tmp_path / "share")
-    monkeypatch.setattr(ss, "kick_deferred_embed", lambda: None)
+    monkeypatch.setattr(ss, "kick_deferred_embed", lambda session_id: None)
 
 
 def _check(monkeypatch, *flags):

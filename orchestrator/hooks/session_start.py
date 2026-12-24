@@ -1028,8 +1028,22 @@ def newest_session_archive(transcripts_dir: Path) -> Path | None:
     return archives[0] if archives else None
 
 
-def kick_deferred_embed() -> None:
-    """After a compaction, embed the most-recent ARCHIVED (pre-compaction)
+def archive_to_embed(transcripts_dir: Path, session_id: str) -> tuple[Path | None, str]:
+    """The archive of the session this hook runs for, or the newest one when that session has
+    none, and which of the two it is. Two sessions can share one install, so the newest archive
+    can be the other one's."""
+    if _SESSION_ARCHIVE.match(f"{session_id}.jsonl"):
+        own = transcripts_dir / f"{session_id}.jsonl"
+        if own.is_file():
+            return own, "this session's archive"
+        why = f"session {session_id} has no archive"
+    else:
+        why = "the hook got no usable session id"
+    return newest_session_archive(transcripts_dir), f"the newest archive, {why}"
+
+
+def kick_deferred_embed(session_id: str = "") -> None:
+    """After a compaction, embed this session's ARCHIVED (pre-compaction)
     transcript in a detached background process — "embed after compact".
 
     Post-compaction the live JSONL is the compacted summary (full texture gone),
@@ -1042,7 +1056,7 @@ def kick_deferred_embed() -> None:
     swallowed — a failed embed must never block session start.
     """
     try:
-        archive = newest_session_archive(TRANSCRIPTS_DIR)
+        archive, which = archive_to_embed(TRANSCRIPTS_DIR, session_id)
         if archive is None:
             return
         # index_transcript() takes a Path (it calls path.exists()/path.read_text());
@@ -1069,7 +1083,7 @@ def kick_deferred_embed() -> None:
             "    sys.exit(1)\n"
         ).format(
             hooks=str(HOOK_FILE.parent), db=str(DB_PATH),
-            arc=str(archive), arcname=archive.name,
+            arc=str(archive), arcname=f"{archive.name} ({which})",
         )
         # Route the detached child's stderr to a log file (not DEVNULL) so both the
         # success line and any traceback are visible after the fact. The parent
@@ -2017,7 +2031,7 @@ def main():
     # /checkpoint + session_end path owns embedding, so kicking it here would be
     # redundant work on the critical path.
     if source == "compact" and (not page or page[0] == 1):
-        kick_deferred_embed()  # once, not once per page
+        kick_deferred_embed(str(hook_input.get("session_id") or ""))  # once, not once per page
 
     if page:
         k, n = page

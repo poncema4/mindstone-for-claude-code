@@ -282,16 +282,34 @@ def prune_deleted_memory_chunks(store, memory_dir: Path, stored_paths, live: set
     deleted memory stayed recallable forever (#111: design_synapse.md, deleted,
     still had 4 chunks). Judged against the SAME `live` snapshot the hash state
     was filtered with, so state and chunks always agree: re-checking the disk
-    here would race a non-atomic save or a git stash, deleting chunks whose hash
+    alone would race a non-atomic save or a git stash, deleting chunks whose hash
     is still recorded, and the file would never be re-embedded. Only paths
     directly under memory_dir are considered.
+
+    The disk is checked as well, and only "no such file" counts as deleted: a path
+    stored in other letter case is not in `live` but still names a real file. An
+    empty `live` is a folder that could not be read (glob hides the error), not a
+    store whose every memory was deleted, so nothing is pruned.
     """
     pruned = 0
+    if not live:
+        return pruned
     for sp in stored_paths:
-        if Path(sp).parent == memory_dir and sp not in live:
+        if Path(sp).parent == memory_dir and sp not in live and _is_gone(sp):
             store.delete_by_source_path(sp)
             pruned += 1
     return pruned
+
+
+def _is_gone(path: str) -> bool:
+    """True only when the system says there is no such file; a link counts as there."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
@@ -387,12 +405,16 @@ def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
                 print(f"[session_end] Failed to re-index {p.name}: {e}", file=sys.stderr)
                 errors.append(f"{p.name}: {(str(e) or type(e).__name__)[:200]}")
 
-        # Drop state entries for deleted memory files, and their chunks.
+        # Drop state entries for deleted memory files, and their chunks. A file that still had
+        # an entry is missing for the first time: its chunks go at the next checkpoint, so a
+        # folder that is only briefly incomplete loses none.
+        known = set(state)
         live = {str(p) for p in MEMORY_DIR.glob("*.md")}
-        state = {k: v for k, v in state.items() if k in live}
+        if live:  # none at all means the folder could not be read, not that every memory is gone
+            state = {k: v for k, v in state.items() if k in live}
         _save_index_state(state)
         try:
-            prune_deleted_memory_chunks(store, MEMORY_DIR, stored.keys(), live)
+            prune_deleted_memory_chunks(store, MEMORY_DIR, stored.keys() - known, live)
         except Exception as e:
             print(f"[session_end] Could not prune deleted memories' chunks ({e})", file=sys.stderr)
 

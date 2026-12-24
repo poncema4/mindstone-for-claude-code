@@ -71,6 +71,7 @@ def main() -> int:
         se.prune_deleted_memory_chunks(store, mem, stored(), live)
         check("a file missing only AFTER the live snapshot keeps its chunks", str(kept) in stored())
         kept.write_text("x")
+        store.close()
 
         # Wiring: through the real reindex_changed_memory, with a stub embedder.
         import embedder as emb
@@ -89,18 +90,23 @@ def main() -> int:
         se.MEMORY_DIR, se.DB_PATH, se.STATE_PATH = wmem, tmp / "w.db", tmp / "w-state.json"
         try:
             a, b = wmem / "feedback_a.md", wmem / "feedback_b.md"
+            (wmem / "feedback_c.md").write_text("---\nname: c\n---\n\n# C\n\nbody c\n")
             a.write_text("---\nname: a\n---\n\n# A\n\nbody a\n")
             se.reindex_changed_memory()
             a.rename(b)
             se.reindex_changed_memory()
+            se.reindex_changed_memory()  # pruned by the second checkpoint that finds it missing
             ws = VectorStore(tmp / "w.db")
             wpaths = {r[0] for r in ws._conn_or_init().execute("SELECT source_path FROM chunks")}
             check("wiring: a RENAMED memory keeps its chunks under the new name", str(b) in wpaths)
             check("  and the old name's chunks are pruned", str(a) not in wpaths)
             b.unlink()
             se.reindex_changed_memory()
+            se.reindex_changed_memory()
             wpaths = {r[0] for r in ws._conn_or_init().execute("SELECT source_path FROM chunks")}
-            check("wiring: a DELETED memory's chunks are pruned by the checkpoint path", not wpaths)
+            check("wiring: a DELETED memory's chunks are pruned by the checkpoint path",
+                  wpaths == {str(wmem / "feedback_c.md")})
+            ws.close()
         finally:
             emb.Embedder, se.MEMORY_DIR, se.DB_PATH, se.STATE_PATH = saved
 
@@ -119,6 +125,10 @@ def main() -> int:
 
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0
+
+
+def test_index_hygiene():
+    assert main() == 0
 
 
 if __name__ == "__main__":
