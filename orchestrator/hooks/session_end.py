@@ -25,6 +25,7 @@ logs a warning to stderr and exits cleanly.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -35,6 +36,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import oscompat
 from claude_dirs import config_dir, find_transcript, project_dir_names
 from textclean import read_user_text
 from transcript_mirror import mirror
@@ -245,6 +247,11 @@ VOLATILE_FM_KEYS = ("hits:", "last_applied:", "prevented:")
 
 STATE_PATH = ORCHESTRATOR_DIR / ".memory-index-state.json"
 
+# How far each archived transcript was scanned for memory use: {archive name: bytes}. Its own file,
+# because a checkpoint holds its copy of STATE_PATH for minutes while it embeds and then writes it back.
+HIT_OFFSETS_PATH = ORCHESTRATOR_DIR / ".hit-scan-offsets.json"
+_OLD_OFFSETS_KEY = "hit_scan_offsets"  # where they were in STATE_PATH
+
 
 def _memory_body_hash(path: Path) -> str:
     """Hash the file with volatile frontmatter counter lines stripped."""
@@ -370,7 +377,9 @@ def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
 
         # Drop state entries for deleted memory files.
         live = {str(p) for p in MEMORY_DIR.glob("*.md")}
-        state = {k: v for k, v in state.items() if k in live}
+        # The old scan offsets stay until the Stop hook has taken them over.
+        state = {k: v for k, v in state.items()
+                 if k in live or (k == _OLD_OFFSETS_KEY and not HIT_OFFSETS_PATH.exists())}
         _save_index_state(state)
 
         return (
@@ -448,6 +457,88 @@ def authored_text(chunk: str) -> str:
     return "\n".join(out)
 
 
+@contextlib.contextmanager
+def locked(path: Path):
+    """Hold path's lock file, the one transcript_mirror takes when path is an archive."""
+    with open(path.with_name(path.name + ".lock"), "a", encoding="utf-8", newline="\n") as lk:
+        oscompat.lock(lk.fileno())
+        yield
+
+
+def load_hit_offsets() -> tuple[dict[str, int], str]:
+    """The scan offsets, and why some may be missing ("" when none are). Call it with
+    HIT_OFFSETS_PATH locked. Without the file, the offsets an older version kept in STATE_PATH are
+    taken over; the next save creates the file, so that happens once."""
+    why = f"{HIT_OFFSETS_PATH.name} is damaged"
+    try:
+        data = json.loads(HIT_OFFSETS_PATH.read_bytes())
+    except FileNotFoundError:
+        try:
+            state = json.loads(STATE_PATH.read_bytes())
+        except FileNotFoundError:
+            return {}, ""  # a new install: nothing was scanned yet
+        except ValueError:
+            state = None
+        # Every checkpoint of the older version dropped offsets, so even a valid key can lack some.
+        why = f"there is no {HIT_OFFSETS_PATH.name} yet"
+        data = state.get(_OLD_OFFSETS_KEY) if isinstance(state, dict) else None
+    except ValueError:
+        data = None
+    else:
+        if isinstance(data, dict) and all(type(v) is int and v >= 0 for v in data.values()):
+            return data, ""
+    good = data.items() if isinstance(data, dict) else ()
+    return {k: v for k, v in good if type(v) is int and v >= 0}, why
+
+
+def save_hit_offsets(offsets: dict[str, int]) -> None:
+    """Call it with HIT_OFFSETS_PATH locked. Raises when the file can't be written."""
+    tmp = HIT_OFFSETS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(offsets, indent=0, sort_keys=True), encoding="utf-8", newline="\n")
+    tmp.replace(HIT_OFFSETS_PATH)
+
+
+def take_unscanned(archived_path: Path) -> bytes:
+    """The complete lines written to the archive since its last scan, and mark them as scanned.
+
+    One lock covers the read and the write of the offsets, so two sessions can't drop or rewind
+    each other's, and no two scans get the same lines. The archive's own lock keeps a copy in
+    progress from looking like a transcript that got shorter. Where offsets were lost, the
+    archives they belonged to count as scanned: a recount would credit every memory again.
+    """
+    with locked(archived_path), locked(HIT_OFFSETS_PATH):
+        offsets, why = load_hit_offsets()
+        before = dict(offsets)
+        if why:
+            for p in archived_path.parent.glob("*.jsonl"):
+                offsets.setdefault(p.name, p.stat().st_size)
+            print(f"[session_end] {why}: {len(offsets) - len(before)} transcript(s) without a scan "
+                  "offset are marked as already counted for memory hits", file=sys.stderr)
+
+        # Keyed by filename so a re-archive of the same session continues rather than restarting.
+        key = archived_path.name
+        start = offsets.get(key, 0)
+        # Truncated or replaced file: never seek past EOF and silently scan nothing.
+        if start > archived_path.stat().st_size:
+            start = 0
+        with archived_path.open("rb") as fh:
+            fh.seek(start)
+            raw = fh.read()
+
+        # LINE-ALIGN the watermark. `archive_transcript` copies a JSONL that Claude
+        # Code may be appending to concurrently, so the last record can be TORN.
+        # Advancing to EOF across a partial record would scan half of it now and skip
+        # the rest forever; stopping at the last newline means the torn record is
+        # simply re-read next time, when it is whole. (Cairn's note on #93.)
+        cut = raw.rfind(b"\n") + 1
+        # Record the new watermark even if nothing matches, so an unproductive turn
+        # does not leave the window open to be rescanned next time.
+        offsets[key] = start + cut
+        if why or offsets != before:
+            save_hit_offsets(offsets)
+        return raw[:cut]
+
+
 def auto_increment_hits(archived_path: Path) -> list[str]:
     """Credit a memory with a citation when its name appears in NEW authored text.
 
@@ -479,45 +570,13 @@ def auto_increment_hits(archived_path: Path) -> list[str]:
     if not MEMORY_DIR.exists():
         return []
 
-    # Resume from wherever the previous scan stopped. Keyed by filename so a
-    # re-archive of the same session continues rather than restarting.
-    state = _load_index_state()
-    offsets = state.setdefault("hit_scan_offsets", {})
-    key = archived_path.name
     try:
-        size = archived_path.stat().st_size
-    except Exception:
+        raw = take_unscanned(archived_path)
+    except OSError as e:
+        # Nothing was marked as scanned, so the next turn counts these lines.
+        print(f"[session_end] Memory hits not counted this turn: {e}", file=sys.stderr)
         return []
-    start = int(offsets.get(key, 0) or 0)
-    # Truncated or replaced file — never seek past EOF and silently scan nothing.
-    if start > size:
-        start = 0
-
-    try:
-        with archived_path.open("rb") as fh:
-            fh.seek(start)
-            raw = fh.read()
-    except Exception:
-        return []
-
-    # LINE-ALIGN the watermark. `archive_transcript` copies a JSONL that Claude
-    # Code may be appending to concurrently, so the last record can be TORN.
-    # Advancing to EOF across a partial record would scan half of it now and skip
-    # the rest forever; stopping at the last newline means the torn record is
-    # simply re-read next time, when it is whole. (Cairn's note on #93.)
-    cut = raw.rfind(b"\n") + 1
-    if cut <= 0:
-        # No complete record in the window yet — leave the watermark alone and
-        # come back when there is one. Advancing here would skip the record.
-        return []
-    transcript_text = raw[:cut].decode("utf-8", errors="ignore")
-
-    # Record the new watermark even if nothing matches, so an unproductive turn
-    # does not leave the window open to be rescanned next time.
-    offsets[key] = start + cut
-    _save_index_state(state)
-
-    transcript_text = authored_text(transcript_text)
+    transcript_text = authored_text(raw.decode("utf-8", errors="ignore"))
     if not transcript_text.strip():
         return []
 
@@ -804,6 +863,5 @@ def main():
             sys.exit(1)
 
 if __name__ == "__main__":
-    import oscompat
     oscompat.utf8_stdio()
     main()

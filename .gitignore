@@ -47,6 +47,7 @@ orchestrator/vectors.db.bak*
 orchestrator/vectors.db.restrip-*
 orchestrator/*.db.bak*
 orchestrator/.memory-index-state.json
+orchestrator/.hit-scan-offsets.json*
 orchestrator/transcripts/
 # Synapse client config is per-machine (base_url, handle, channels for *this* user).
 # The example templates (*.example.toml) ARE committed; copy them locally.

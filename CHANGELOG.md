@@ -57,6 +57,17 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   nothing when more than 4096 other chunks were nearer. The types now limit which rows the KNN may
   return. `last_search_stats` keeps its keys, and `knn_capped` is set only when more rows of the
   type exist than were returned.
+- **A checkpoint no longer makes memories count twice.** How far each transcript was scanned for
+  memory use was kept in `.memory-index-state.json`. A checkpoint reads that file, embeds for
+  minutes and writes its old copy back without those offsets, so the next turn scanned the whole
+  transcript again and credited every memory in it once more. Two sessions could rewind each other's
+  offsets the same way.
+  - The offsets are now in `orchestrator/.hit-scan-offsets.json`, read and written under a lock. An
+    offset only goes back when its transcript got shorter.
+  - Offsets in the old file are taken over once. A transcript whose offset was already lost, or
+    is lost because the new file is damaged, counts as scanned instead of being counted again, and
+    the Stop hook says so. New text is counted as before.
+  - `hit_counter_audit.py --seed-watermarks` uses the new file too.
   Thanks to @poncema4 for this fix.
 - **MS4CC installs on Windows (Git Bash).** `install.sh` stopped at once without `rsync`, which Git for
   Windows doesn't have, and `bootstrap.sh` could not have finished:
