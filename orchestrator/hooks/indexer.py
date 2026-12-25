@@ -526,6 +526,8 @@ class Indexer:
         self.store = store
         self.embedder = embedder
         self.verbose = verbose
+        # Chunks the last index_transcript call saved, also when it raised.
+        self.saved = 0
 
     def _log(self, msg: str):
         if self.verbose:
@@ -553,7 +555,6 @@ class Indexer:
 
         Prints progress with an ETA to stderr when there is more than one batch."""
         total = len(chunks)
-        stored = 0
         started = time.monotonic()
         start = end = 0
         embedded: list = []  # vectors of chunks[start:end], the carried ones first
@@ -564,7 +565,7 @@ class Indexer:
                 end += 1
             embedded += self.embedder.embed_batch([c.text for c in chunks[begin:end]])
             kept, vectors, tail = self._storable(chunks[start:end], embedded, last=end == total)
-            stored += self.store.upsert(kept, vectors)
+            self.saved += self.store.upsert(kept, vectors)
             start, embedded = start + tail, embedded[tail:]
             if begin > 0 or end < total:
                 elapsed = time.monotonic() - started
@@ -574,7 +575,7 @@ class Indexer:
                           f"({elapsed:.0f} s, about {eta:.0f} s left)", file=sys.stderr, flush=True)
                 except (OSError, ValueError):  # stderr is closed: no reason to stop saving
                     pass
-        return stored
+        return self.saved
 
     def index_memory_file(self, path: Path) -> int:
         """Chunk + embed + store a single memory file. Returns number of new chunks."""
@@ -615,6 +616,7 @@ class Indexer:
         If the file is SHORTER than what we've stored (truncated/replaced — should
         never happen for an append-only transcript), rebuild from scratch.
         """
+        self.saved = 0
         if not path.exists():
             return 0
         text = path.read_text(encoding="utf-8")

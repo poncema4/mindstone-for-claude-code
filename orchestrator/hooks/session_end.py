@@ -213,15 +213,16 @@ def vectorize_transcript(archived_path: Path) -> dict:
         return result
 
     store = VectorStore(DB_PATH)
+    indexer = Indexer(store, embedder, verbose=False)
     try:
         store.init_schema()
         # index_transcript returns 0 for a missing file, which reads as "nothing new".
         if not archived_path.exists():
             raise FileNotFoundError(f"archive is missing: {archived_path}")
-        result["chunks"] = Indexer(store, embedder, verbose=False).index_transcript(archived_path)
+        result["chunks"] = indexer.index_transcript(archived_path)
     except Exception as e:
         print(f"[session_end] Failed to index transcript: {e}", file=sys.stderr)
-        result["chunks"] = 0
+        result["chunks"] = indexer.saved  # batches saved before the error stay saved
         result["error"] = (str(e) or type(e).__name__)[:200]
     finally:
         # Closing discards a transaction a failed upsert left open. Without it
