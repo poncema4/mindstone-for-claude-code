@@ -526,7 +526,8 @@ class Indexer:
         self.store = store
         self.embedder = embedder
         self.verbose = verbose
-        # Chunks the last index_transcript call saved, also when it raised.
+        # Chunks the last index_transcript call has saved in batches, for when it raises. A rebuild
+        # saves once, at its end, and leaves this at 0.
         self.saved = 0
         # The tail that call kept for the next run: (chunks, first line), or None.
         self.held_back: tuple[int, int] | None = None
@@ -566,9 +567,10 @@ class Indexer:
             while end < total and chunks[end - 1].end_line >= chunks[end].start_line:
                 end += 1
             embedded += self.embedder.embed_batch([c.text for c in chunks[begin:end]])
-            kept, vectors, tail = self._storable(chunks[start:end], embedded, last=end == total)
+            kept, vectors = self._storable(chunks[start:end], embedded, last=end == total)
             self.saved += self.store.upsert(kept, vectors)
-            start, embedded = start + tail, embedded[tail:]
+            waiting = self.held_back[0] if self.held_back else 0
+            start, embedded = end - waiting, embedded[len(embedded) - waiting:]
             if begin > 0 or end < total:
                 elapsed = time.monotonic() - started
                 eta = elapsed / end * (total - end)
@@ -577,8 +579,6 @@ class Indexer:
                           f"({elapsed:.0f} s, about {eta:.0f} s left)", file=sys.stderr, flush=True)
                 except (OSError, ValueError):  # stderr is closed: no reason to stop saving
                     pass
-        if start < total:
-            self.held_back = (total - start, chunks[start].start_line)
         return self.saved
 
     def index_memory_file(self, path: Path) -> int:
@@ -642,20 +642,29 @@ class Indexer:
         if last_embedded and last_embedded == total_lines:
             return 0
 
-        # Baseline (nothing stored yet) OR rebuild (last_embedded > total_lines,
-        # i.e. the file shrank/was replaced → stale chunks must be cleared first).
+        # Baseline: nothing stored yet. It deletes nothing: any rows there now are
+        # batches another run has saved since the check above.
+        if not last_embedded:
+            chunks = chunk_transcript(text, str(path))
+            n = self._embed_and_store(chunks, f"{path.name} (full baseline)")
+            self._log(f"  indexed transcript (full baseline): {path.name} → {n} chunks")
+            return n
+
+        # Rebuild (last_embedded > total_lines, i.e. the file shrank/was replaced →
+        # stale chunks must be cleared first). It saves once, not in batches: after a
+        # save, another rebuild's delete would take those lines, and resume would go
+        # on after this run's later ones.
         chunks = chunk_transcript(text, str(path))
         if not chunks:
             return 0
-        # Only a rebuild deletes. Nothing was stored at the check above, so any rows
-        # there now are batches another run has saved since.
-        if last_embedded:
-            self.store.delete_by_source_path(str(path))
-        n = self._embed_and_store(chunks, f"{path.name} (full baseline)")
+        self.store.delete_by_source_path(str(path))
+        chunks, vectors = self._storable(
+            chunks, self.embedder.embed_batch([c.text for c in chunks]))
+        n = self.store.upsert(chunks, vectors)
         self._log(f"  indexed transcript (full baseline): {path.name} → {n} chunks")
         return n
 
-    def _storable(self, chunks: list, vectors: list, last: bool) -> tuple[list, list, int]:
+    def _storable(self, chunks: list, vectors: list, last: bool = True) -> tuple[list, list]:
         """Drop failed embeds without moving the resume point past a retryable one.
 
         Transcript indexing resumes from the highest stored end_line. A failure
@@ -665,8 +674,9 @@ class Indexer:
         one (counted in failed=N), or it would wedge the transcript and re-embed
         the whole growing tail every checkpoint.
 
-        Returns the chunks to store, their vectors, and the index the held-back tail
-        starts at. `last`: these chunks end the pass, so that tail waits for the next run.
+        Returns the chunks to store and their vectors, and sets self.held_back to the
+        tail it stopped before. `last`: these chunks end the pass, so that tail waits
+        for the next run; otherwise it is carried into the next batch.
         """
         n = len(vectors)
         tail = n
@@ -684,7 +694,8 @@ class Indexer:
             print(f"[indexer] {dropped + retry}/{n} chunk(s) not stored "
                   f"({dropped} failed mid-pass and dropped, "
                   f"{retry} retry next run)", file=sys.stderr)
-        return [chunks[i] for i in keep], [vectors[i] for i in keep], tail
+        self.held_back = (n - tail, chunks[tail].start_line) if tail < n else None
+        return [chunks[i] for i in keep], [vectors[i] for i in keep]
 
     def backfill(self, memory_dir: Path | None, transcripts_dir: Path | None) -> dict:
         """Re-index everything in the given directories. Returns counts."""

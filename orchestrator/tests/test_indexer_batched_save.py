@@ -252,6 +252,30 @@ def test_a_shorter_transcript_still_replaces_what_was_stored(I, transcript):
     assert [c.text for c in store.rows] == ["new 1", "new 2", "new 3"]
 
 
+def test_two_overlapping_rebuilds_lose_no_line(I, transcript):
+    """The transcript got shorter, and run B looked at the store before run A cleared it. B's delete
+    lands after A's first save, and B is stopped before it saves anything. One more normal run must
+    leave every line stored."""
+    store = FakeStore()
+    I.Indexer(store, FakeEmbedder()).index_transcript(transcript)
+    transcript.write_text("\n".join(f"new {i}" for i in range(1, 31)), encoding="utf-8", newline="\n")
+    save, look = store.upsert, store.max_end_line_for_source
+
+    def save_then_run_b(chunks, vectors):
+        store.upsert = save
+        n = save(chunks, vectors)
+        store.max_end_line_for_source = lambda source_path: 45  # what B saw
+        with pytest.raises(KeyboardInterrupt):
+            I.Indexer(store, FakeEmbedder(stop_after=0)).index_transcript(transcript)
+        store.max_end_line_for_source = look
+        return n
+
+    store.upsert = save_then_run_b
+    I.Indexer(store, FakeEmbedder()).index_transcript(transcript)
+    I.Indexer(store, FakeEmbedder()).index_transcript(transcript)
+    assert {c.text for c in store.rows} == {f"new {i}" for i in range(1, 31)}
+
+
 def test_the_progress_line_on_a_closed_stderr_does_not_end_a_run(I, transcript, monkeypatch):
     """A stream that was closed in this process raises ValueError, not OSError."""
     stream = io.StringIO()

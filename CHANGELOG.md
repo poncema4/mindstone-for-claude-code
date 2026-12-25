@@ -63,25 +63,13 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
     it is in, so a turn with more than 500 chunks is saved as one batch.
   - **A failed embed at the end of a batch is decided by the next one.** Those chunks are carried
     over: dropped if something after them embeds, kept for the next run if nothing does, as before.
-  Thanks to @poncema4 for finding that a stop inside a long turn lost the rest of it.
-- **A first index run no longer deletes what another run just saved** (`orchestrator/hooks/indexer.py`).
-  Two first runs of one transcript could overlap (a session start and a `/checkpoint`): one deleted
-  the other's first batch, and resume went on after that run's later lines. Only a rebuild deletes now.
-  Thanks to @poncema4 for this fix.
-- **Chunks that always fail to embed no longer stop a transcript** (`orchestrator/hooks/indexer.py`). A
-  run ended at a batch whose end failed, so the last chunk of a long turn that filled a batch, or a
-  whole batch, stopped every run at the same place. They are now carried into the next batch.
-  Thanks to @poncema4 for this fix.
-- **The progress line can't end an index run** (`orchestrator/hooks/indexer.py`). It raised once the
-  reader of the pipe was gone, right after the first saved batch.
-  Thanks to @poncema4 for this fix.
-- **`/checkpoint` counts the batches saved before an error** (`orchestrator/hooks/session_end.py`). It
-  reported 0 new chunks when a run ended with an exception, whatever it had saved.
-  Thanks to @poncema4 for this fix.
-- **`/checkpoint` names a transcript tail that is held back** (`orchestrator/hooks/session_end.py`)
-  (#202). When the end of a transcript can't be embedded it is kept for the next run, a long turn as a
-  whole, and that can repeat every time. The verdict now gives its first line and chunk count.
-  Thanks to @poncema4 for this fix.
+  - **A first run deletes nothing,** so it can't take what an overlapping run has saved. A rebuild,
+    after a transcript got shorter, still deletes, embeds everything and saves once.
+  - **`/checkpoint` counts the batches saved before an error,** and names a transcript tail that is
+    held back, with its first line and chunk count (#202). A long last turn whose end can't be
+    embedded is kept back whole, and that could repeat at every run with nothing saying so.
+  Thanks to @poncema4 for these fixes, and for finding that a stop inside a long turn lost the rest
+  of it.
 - **MS4CC installs on Windows (Git Bash).** `install.sh` stopped at once without `rsync`, which Git for
   Windows doesn't have, and `bootstrap.sh` could not have finished:
   - **Without rsync** the engine folders are mirrored with `cp` and swapped in by renames, so a folder
