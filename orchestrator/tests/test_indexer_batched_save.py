@@ -210,19 +210,36 @@ def test_a_line_with_more_chunks_than_a_batch_is_one_batch(I, tmp_path, monkeypa
         sorted((c.start_line, c.text) for c in fake_chunks(p.read_text(), str(p)))
 
 
-def test_a_held_back_failed_tail_stops_the_run(I, transcript):
-    """Batch 1's last two chunks fail to embed, so they are held back for retry, and batch 2 would
-    embed fine. Saving batch 2 would move the resume point past the held-back chunks, so the run
-    stops at them; the next run retries them."""
+def test_a_failed_tail_is_carried_into_the_next_batch(I, transcript):
+    """Batch 1's last two chunks fail to embed. Batch 2 embeds, so the embedder was up and the two
+    chunks are the problem: they are dropped, as in one pass over everything, and the run goes on."""
     store = FakeStore()
     first = FakeEmbedder(fail={"line 9", "line 10"})
-    assert I.Indexer(store, first).index_transcript(transcript) == 8
-    assert first.batches == 1  # batch 2 was never embedded
-    assert store.max_end_line_for_source(str(transcript)) == 8  # nothing past the held-back tail
+    assert I.Indexer(store, first).index_transcript(transcript) == 43
+    assert first.embedded == [f"line {n}" for n in range(1, 46)]  # nothing is embedded twice
+    assert [c.end_line for c in store.rows] == [n for n in range(1, 46) if n not in (9, 10)]
 
+
+def test_nothing_is_saved_past_a_failed_tail_before_it_is_decided(I, transcript):
+    """The same tail, and a stop before batch 2 is embedded: the next run retries the two chunks."""
+    store = FakeStore()
+    with pytest.raises(KeyboardInterrupt):
+        I.Indexer(store, FakeEmbedder(stop_after=1, fail={"line 9", "line 10"})).index_transcript(transcript)
+    assert store.max_end_line_for_source(str(transcript)) == 8
     second = FakeEmbedder()
-    assert I.Indexer(store, second).index_transcript(transcript) == 37
+    I.Indexer(store, second).index_transcript(transcript)
     assert second.embedded[:2] == ["line 9", "line 10"]
+    assert [c.end_line for c in store.rows] == list(range(1, 46))
+
+
+def test_an_outage_to_the_end_of_the_run_is_held_back_across_batches(I, transcript, capsys):
+    """From chunk 9 on nothing embeds, in batch 1 and in the four after it: all of it is kept for the
+    next run, and the warning comes once, not once per batch."""
+    store = FakeStore()
+    assert I.Indexer(store, FakeEmbedder(fail={f"line {n}" for n in range(9, 46)})).index_transcript(transcript) == 8
+    err = capsys.readouterr().err
+    assert err.count("retry next run") == 1 and "37 retry next run" in err
+    assert I.Indexer(store, FakeEmbedder()).index_transcript(transcript) == 37
     assert [c.end_line for c in store.rows] == list(range(1, 46))
 
 

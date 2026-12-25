@@ -61,12 +61,16 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
     turn is split into several chunks that share its line, so a cut inside a turn would have saved
     part of it and skipped the rest for good. A batch runs on past 500 chunks to the end of the turn
     it is in, so a turn with more than 500 chunks is saved as one batch.
-  - **A failed embed at the end of a batch stops the run.** Those chunks are held back for retry,
-    as before; saving the next batch would have moved the resume point past them.
+  - **A failed embed at the end of a batch is decided by the next one.** Those chunks are carried
+    over: dropped if something after them embeds, kept for the next run if nothing does, as before.
   Thanks to @poncema4 for finding that a stop inside a long turn lost the rest of it.
 - **A first index run no longer deletes what another run just saved** (`orchestrator/hooks/indexer.py`).
   Two first runs of one transcript could overlap (a session start and a `/checkpoint`): one deleted
   the other's first batch, and resume went on after that run's later lines. Only a rebuild deletes now.
+  Thanks to @poncema4 for this fix.
+- **Chunks that always fail to embed no longer stop a transcript** (`orchestrator/hooks/indexer.py`). A
+  run ended at a batch whose end failed, so the last chunk of a long turn that filled a batch, or a
+  whole batch, stopped every run at the same place. They are now carried into the next batch.
   Thanks to @poncema4 for this fix.
 - **MS4CC installs on Windows (Git Bash).** `install.sh` stopped at once without `rsync`, which Git for
   Windows doesn't have, and `bootstrap.sh` could not have finished:

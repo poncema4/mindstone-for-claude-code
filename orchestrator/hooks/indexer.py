@@ -545,31 +545,32 @@ class Indexer:
         SAVE_BATCH to the next such boundary, so a single line with more chunks than
         SAVE_BATCH is one batch, never an empty one.
 
-        If _storable holds a batch's failed tail back for retry, the run stops there.
-        Saving a later batch would move the resume point past the held-back chunks,
-        and the next run would never retry them.
+        A failed tail that _storable holds back is carried, with its vectors, into the
+        next batch, so _storable decides over it as it would in one pass: dropped if
+        something after it embeds, kept for the next run if nothing does. Nothing after
+        it is saved before that. No chunk is embedded twice; what is carried stays in
+        memory, at worst the whole tail when the embedder is down to the end.
 
         Prints progress with an ETA to stderr when there is more than one batch."""
         total = len(chunks)
         stored = 0
         started = time.monotonic()
-        start = 0
-        while start < total:
-            end = min(total, start + SAVE_BATCH)
+        start = end = 0
+        embedded: list = []  # vectors of chunks[start:end], the carried ones first
+        while end < total:
+            begin = end
+            end = min(total, begin + SAVE_BATCH)
             while end < total and chunks[end - 1].end_line >= chunks[end].start_line:
                 end += 1
-            part = chunks[start:end]
-            embedded = self.embedder.embed_batch([c.text for c in part])
-            kept, vectors = self._storable(part, embedded)
+            embedded += self.embedder.embed_batch([c.text for c in chunks[begin:end]])
+            kept, vectors, tail = self._storable(chunks[start:end], embedded, last=end == total)
             stored += self.store.upsert(kept, vectors)
-            if is_failed_vector(embedded[-1]):  # _storable held this batch's tail back
-                return stored
-            if start > 0 or end < total:
+            start, embedded = start + tail, embedded[tail:]
+            if begin > 0 or end < total:
                 elapsed = time.monotonic() - started
                 eta = elapsed / end * (total - end)
-                print(f"[indexer] {label}: {end}/{total} chunks saved "
+                print(f"[indexer] {label}: {start}/{total} chunks saved "
                       f"({elapsed:.0f} s, about {eta:.0f} s left)", file=sys.stderr, flush=True)
-            start = end
         return stored
 
     def index_memory_file(self, path: Path) -> int:
@@ -645,7 +646,7 @@ class Indexer:
         self._log(f"  indexed transcript (full baseline): {path.name} → {n} chunks")
         return n
 
-    def _storable(self, chunks: list, vectors: list) -> tuple[list, list]:
+    def _storable(self, chunks: list, vectors: list, last: bool) -> tuple[list, list, int]:
         """Drop failed embeds without moving the resume point past a retryable one.
 
         Transcript indexing resumes from the highest stored end_line. A failure
@@ -654,6 +655,9 @@ class Indexer:
         the embedder was up, so the chunk itself is the problem: drop just that
         one (counted in failed=N), or it would wedge the transcript and re-embed
         the whole growing tail every checkpoint.
+
+        Returns the chunks to store, their vectors, and the index the held-back tail
+        starts at. `last`: these chunks end the pass, so that tail waits for the next run.
         """
         n = len(vectors)
         tail = n
@@ -666,11 +670,12 @@ class Indexer:
             while tail and chunks[tail - 1].end_line >= chunks[tail].start_line:
                 tail -= 1
         keep = [i for i in range(tail) if not is_failed_vector(vectors[i])]
-        if len(keep) < n:
-            print(f"[indexer] {n - len(keep)}/{n} chunk(s) not stored "
-                  f"({tail - len(keep)} failed mid-pass and dropped, "
-                  f"{n - tail} retry next run)", file=sys.stderr)
-        return [chunks[i] for i in keep], [vectors[i] for i in keep]
+        dropped, retry = tail - len(keep), n - tail if last else 0
+        if dropped or retry:
+            print(f"[indexer] {dropped + retry}/{n} chunk(s) not stored "
+                  f"({dropped} failed mid-pass and dropped, "
+                  f"{retry} retry next run)", file=sys.stderr)
+        return [chunks[i] for i in keep], [vectors[i] for i in keep], tail
 
     def backfill(self, memory_dir: Path | None, transcripts_dir: Path | None) -> dict:
         """Re-index everything in the given directories. Returns counts."""
