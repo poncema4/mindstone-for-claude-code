@@ -89,6 +89,7 @@ API_KEY_FILE = Path.home() / ".config" / "openai-api-key"  # only consulted if b
 
 # Patterns and scrub() live in scrubber.py so every store writer shares them;
 # re-exported here for existing importers (`from embedder import scrub`).
+from oscompat import print_stderr  # noqa: E402
 from scrubber import SECRET_PATTERNS, scrub  # noqa: E402,F401
 from textclean import no_lone_surrogates  # noqa: E402
 
@@ -293,12 +294,11 @@ class Embedder:
                     continue
                 # Non-length error (network, model down, etc.): don't spin.
                 self.stats["failed"] += 1
-                print(f"[embedder] embed failed ({type(e).__name__}: {str(e)[:120]}); "
-                      f"using zero vector", file=sys.stderr)
+                print_stderr(f"[embedder] embed failed ({type(e).__name__}: {str(e)[:120]}); "
+                             f"using zero vector")
                 return [0.0] * DEFAULT_DIMS
         self.stats["failed"] += 1
-        print("[embedder] embed still rejected after truncation; using zero vector",
-              file=sys.stderr)
+        print_stderr("[embedder] embed still rejected after truncation; using zero vector")
         return [0.0] * DEFAULT_DIMS
 
     def _counted(self, vectors: list[list[float]]) -> list[list[float]]:
@@ -333,8 +333,8 @@ class Embedder:
                 resp = client.embeddings.create(model=self.model, input=batch)
                 out.extend(self._counted([item.embedding for item in resp.data]))
             except Exception as e:
-                print(f"[embedder] batch embed failed ({str(e)[:100]}); "
-                      f"retrying per-item", file=sys.stderr)
+                print_stderr(f"[embedder] batch embed failed ({str(e)[:100]}); "
+                             f"retrying per-item")
                 for c in batch:
                     out.append(self._embed_one_safe(client, c))
         return out
