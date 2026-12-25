@@ -25,6 +25,7 @@ import sys
 from pathlib import Path
 
 from embedder import Embedder, is_failed_vector, scrub
+from oscompat import print_stderr
 from textclean import read_user_text
 try:
     from embedder import SAFE_INPUT_CHARS as _SAFE_INPUT_CHARS
@@ -624,9 +625,9 @@ class Indexer:
                 tail -= 1
         keep = [i for i in range(tail) if not is_failed_vector(vectors[i])]
         if len(keep) < n:
-            print(f"[indexer] {n - len(keep)}/{n} chunk(s) not stored "
-                  f"({tail - len(keep)} failed mid-pass and dropped, "
-                  f"{n - tail} retry next run)", file=sys.stderr)
+            print_stderr(f"[indexer] {n - len(keep)}/{n} chunk(s) not stored "
+                         f"({tail - len(keep)} failed mid-pass and dropped, "
+                         f"{n - tail} retry next run)")
         return [chunks[i] for i in keep], [vectors[i] for i in keep]
 
     def backfill(self, memory_dir: Path | None, transcripts_dir: Path | None) -> dict:

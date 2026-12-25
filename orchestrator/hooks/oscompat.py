@@ -64,6 +64,15 @@ def detached() -> dict:
     return {"start_new_session": True}
 
 
+def print_stderr(msg: str) -> None:
+    """Print to stderr. A closed or broken stderr never ends the work the message is about, and is
+    replaced: Python flushes it again at exit, and that failure would turn the exit code into 120."""
+    try:
+        print(msg, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
 def utf8_stdio() -> None:
     """Read and write UTF-8 on stdin, stdout and stderr, as Claude Code does. A pipe on Windows
     uses the ANSI code page instead: a dash arrives garbled, and an emoji can't be printed at all.

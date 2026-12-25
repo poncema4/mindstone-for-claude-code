@@ -258,3 +258,78 @@ def test_session_start_loads_the_log_after_a_failed_checkpoint(checkpoint, older
     assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
     context = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
     assert "Checkpoint FAILED to index" in context and "DEGRADED BOOT" not in context and "feedback_a" in context
+
+
+# ---------------------------------------------------------------- stderr is closed
+
+def turns(*words: str) -> str:
+    """One turn per word, each long enough to be a chunk of its own."""
+    return "".join(said(f"{w} " + "filler " * 180) for w in words)
+
+
+CLOSED = "import os\nr, w = os.pipe(); os.close(r); os.dup2(w, 2)"  # the reader is gone: every write raises
+
+
+@pytest.mark.parametrize("url", [None, "http://127.0.0.1:9/v1"])
+def test_a_closed_stderr_and_failed_chunks_still_finish_the_checkpoint(checkpoint, url):
+    """One chunk is refused, or all are. The good ones are stored, and the pass over the memory files,
+    LOG.md and the exit code are as with an open stderr."""
+    checkpoint.write(checkpoint.live, turns("one", "POISON", "three", "four"))
+    code, _ = checkpoint.run(before=CLOSED, url=url)
+    assert code == 1
+    failed = 4 if url else 1
+    assert checkpoint.stored("transcript") == 4 - failed
+    assert f"FAILED to index: {failed} transcript chunk(s) failed to embed" in checkpoint.log()
+    assert checkpoint.stored("memory") == (0 if url else 1)
+
+
+def test_a_closed_stderr_and_an_error_still_finish_the_checkpoint(checkpoint):
+    """vectorize_transcript's own message about the error can't be printed either."""
+    denied = ("import pathlib\nreal = pathlib.Path.read_text\n"
+              "def read_text(self, *a, **k):\n"
+              "    if self.name == 's1.jsonl': raise PermissionError(13, 'Permission denied')\n"
+              "    return real(self, *a, **k)\n"
+              "pathlib.Path.read_text = read_text\n")
+    code, _ = checkpoint.run(before=denied + CLOSED)
+    assert code != 0
+    assert "FAILED to index: transcript not indexed: [Errno 13] Permission denied" in checkpoint.log()
+    assert checkpoint.stored("memory") == 1
+
+
+def test_a_closed_stderr_and_a_failed_memory_file_still_finish_the_checkpoint(checkpoint):
+    checkpoint.write(checkpoint.memory, "---\nname: a\ndescription: a rule\n---\n\nPOISON\n")
+    code, _ = checkpoint.run(before=CLOSED)
+    assert code != 0
+    assert "FAILED to index: 1 memory chunk(s) failed to embed" in checkpoint.log()
+
+
+def test_a_clean_checkpoint_that_cannot_print_its_verdict_is_a_success(checkpoint):
+    """Python flushes stderr when it exits, and turns the exit code into 120 when that fails."""
+    code, _ = checkpoint.run(before=CLOSED)
+    assert code == 0
+    assert checkpoint.stored("transcript") == 1 and "FAILED" not in checkpoint.log()
+
+
+@pytest.mark.parametrize("error", [OSError(22, "Invalid argument"), ValueError("I/O operation on closed file")])
+@pytest.mark.parametrize("refusal", ["refused", "Error code: 400 - refused"])
+def test_the_embedder_on_a_closed_stderr_returns_its_vectors(monkeypatch, refusal, error):
+    """Each of its messages: a refused batch, a refused text, and one refused at every length."""
+    monkeypatch.syspath_prepend(str(ORCH / "hooks"))
+    import embedder
+
+    class Client:
+        embeddings = property(lambda self: self)
+
+        def create(self, model, input):
+            raise RuntimeError(refusal)
+
+    class Closed:
+        def write(self, *_):
+            raise error
+        flush = write
+
+    e = embedder.Embedder()
+    e._client = Client()
+    monkeypatch.setattr(sys, "stderr", Closed())
+    assert [any(v) for v in e.embed_batch(["one", "two"])] == [False, False]
+    assert e.stats["failed"] == 2

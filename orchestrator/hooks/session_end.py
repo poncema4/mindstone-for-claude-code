@@ -36,6 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from claude_dirs import config_dir, find_transcript, project_dir_names
+from oscompat import print_stderr
 from textclean import read_user_text
 from transcript_mirror import mirror
 
@@ -203,13 +204,13 @@ def vectorize_transcript(archived_path: Path) -> dict:
         from indexer import Indexer
         from vectorstore import VectorStore
     except Exception as e:
-        print(f"[session_end] Vector stack unavailable ({e}); skipping vectorization.", file=sys.stderr)
+        print_stderr(f"[session_end] Vector stack unavailable ({e}); skipping vectorization.")
         return result
 
     try:
         embedder = Embedder()
     except Exception as e:
-        print(f"[session_end] Embedder not available ({e}); skipping vectorization.", file=sys.stderr)
+        print_stderr(f"[session_end] Embedder not available ({e}); skipping vectorization.")
         return result
 
     store = VectorStore(DB_PATH)
@@ -220,7 +221,7 @@ def vectorize_transcript(archived_path: Path) -> dict:
             raise FileNotFoundError(f"archive is missing: {archived_path}")
         result["chunks"] = Indexer(store, embedder, verbose=False).index_transcript(archived_path)
     except Exception as e:
-        print(f"[session_end] Failed to index transcript: {e}", file=sys.stderr)
+        print_stderr(f"[session_end] Failed to index transcript: {e}")
         result["chunks"] = 0
         result["error"] = (str(e) or type(e).__name__)[:200]
     finally:
@@ -272,7 +273,7 @@ def _save_index_state(state: dict) -> None:
         tmp.write_text(json.dumps(state, indent=0, sort_keys=True), encoding="utf-8", newline="\n")
         tmp.replace(STATE_PATH)
     except Exception as e:
-        print(f"[session_end] Could not save memory-index state: {e}", file=sys.stderr)
+        print_stderr(f"[session_end] Could not save memory-index state: {e}")
 
 
 def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
@@ -298,7 +299,7 @@ def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
         from indexer import Indexer
         from vectorstore import VectorStore
     except Exception as e:
-        print(f"[session_end] Vector stack unavailable ({e}); skipping memory reindex.", file=sys.stderr)
+        print_stderr(f"[session_end] Vector stack unavailable ({e}); skipping memory reindex.")
         return 0, 0, 0, 0, [f"memory not indexed: {e}"]
 
     errors: list[str] = []
@@ -307,12 +308,12 @@ def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
         try:
             store.init_schema()
         except Exception as e:
-            print(f"[session_end] Could not open the vector store ({e}); skipping memory reindex.", file=sys.stderr)
+            print_stderr(f"[session_end] Could not open the vector store ({e}); skipping memory reindex.")
             return 0, 0, 0, 0, [f"memory not indexed: {e}"]
         try:
             embedder = Embedder()
         except Exception as e:
-            print(f"[session_end] Embedder not available ({e}); skipping memory reindex.", file=sys.stderr)
+            print_stderr(f"[session_end] Embedder not available ({e}); skipping memory reindex.")
             return 0, 0, 0, 0, [f"memory not indexed: {e}"]
 
         # Build {source_path: max(last_seen_at)} for memory chunks already in store.
@@ -328,7 +329,7 @@ def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
                 stored[path] = int(ts or 0)
             conn.close()
         except Exception as e:
-            print(f"[session_end] Could not query vector store ({e}); skipping memory reindex.", file=sys.stderr)
+            print_stderr(f"[session_end] Could not query vector store ({e}); skipping memory reindex.")
             return 0, 0, 0, 0, [f"memory not indexed: {e}"]
 
         idx = Indexer(store, embedder, verbose=False)
@@ -365,7 +366,7 @@ def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
                     files_reindexed += 1
                     chunks_added += n
             except Exception as e:
-                print(f"[session_end] Failed to re-index {p.name}: {e}", file=sys.stderr)
+                print_stderr(f"[session_end] Failed to re-index {p.name}: {e}")
                 errors.append(f"{p.name}: {(str(e) or type(e).__name__)[:200]}")
 
         # Drop state entries for deleted memory files.
@@ -737,7 +738,7 @@ def main():
             with log_path.open("a", encoding="utf-8", newline="\n") as f:
                 f.write("\n".join(log_entry) + "\n")
         except Exception as e:
-            print(f"[session_end] Could not write LOG.md entry: {e}", file=sys.stderr)
+            print_stderr(f"[session_end] Could not write LOG.md entry: {e}")
 
     # Summary to stderr, OK or DEGRADED — /checkpoint step 7's verification reads this.
     # Silence on success made real failures indistinguishable from "fine"
@@ -745,7 +746,7 @@ def main():
     # one that crashed both printed nothing.
     if CHECKPOINT_MODE:
         elapsed = time.monotonic() - started
-        print(
+        print_stderr(
             f"[checkpoint] {'DEGRADED' if problems else 'OK'} in {elapsed:.1f}s — "
             f"{'NOT INDEXED: ' + '; '.join(problems) + ' — ' if problems else ''}"
             f"archived {archived.name} ({'copied' if copied else 'already current'}); "
@@ -753,7 +754,6 @@ def main():
             f"memory files re-embedded {mem_files} (+{mem_chunks} chunks); "
             f"vector health: truncated={trunc}, failed={fail}"
             + (f", error={vec['error']}" if vec["error"] else ""),
-            file=sys.stderr,
         )
 
         # Store health, reported where it will actually be read. The index is
@@ -795,10 +795,10 @@ def main():
                 if degen:
                     bits.append(f"{len(degen)} degenerate invariant(s) "
                                 f"({', '.join(degen[:3])}{'…' if len(degen) > 3 else ''})")
-                print(f"[checkpoint] STORE HEALTH: " + "; ".join(bits)
-                      + ". Run orchestrator/runbooks/invariant_audit.py", file=sys.stderr)
+                print_stderr(f"[checkpoint] STORE HEALTH: " + "; ".join(bits)
+                             + ". Run orchestrator/runbooks/invariant_audit.py")
         except Exception as e:
-            print(f"[checkpoint] store-health check unavailable ({e})", file=sys.stderr)
+            print_stderr(f"[checkpoint] store-health check unavailable ({e})")
 
         if problems:
             sys.exit(1)
