@@ -528,6 +528,8 @@ class Indexer:
         self.verbose = verbose
         # Chunks the last index_transcript call saved, also when it raised.
         self.saved = 0
+        # The tail that call kept for the next run: (chunks, first line), or None.
+        self.held_back: tuple[int, int] | None = None
 
     def _log(self, msg: str):
         if self.verbose:
@@ -575,6 +577,8 @@ class Indexer:
                           f"({elapsed:.0f} s, about {eta:.0f} s left)", file=sys.stderr, flush=True)
                 except (OSError, ValueError):  # stderr is closed: no reason to stop saving
                     pass
+        if start < total:
+            self.held_back = (total - start, chunks[start].start_line)
         return self.saved
 
     def index_memory_file(self, path: Path) -> int:
@@ -616,7 +620,7 @@ class Indexer:
         If the file is SHORTER than what we've stored (truncated/replaced — should
         never happen for an append-only transcript), rebuild from scratch.
         """
-        self.saved = 0
+        self.saved, self.held_back = 0, None
         if not path.exists():
             return 0
         text = path.read_text(encoding="utf-8")

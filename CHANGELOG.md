@@ -78,6 +78,10 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 - **`/checkpoint` counts the batches saved before an error** (`orchestrator/hooks/session_end.py`). It
   reported 0 new chunks when a run ended with an exception, whatever it had saved.
   Thanks to @poncema4 for this fix.
+- **`/checkpoint` names a transcript tail that is held back** (`orchestrator/hooks/session_end.py`)
+  (#202). When the end of a transcript can't be embedded it is kept for the next run, a long turn as a
+  whole, and that can repeat every time. The verdict now gives its first line and chunk count.
+  Thanks to @poncema4 for this fix.
 - **MS4CC installs on Windows (Git Bash).** `install.sh` stopped at once without `rsync`, which Git for
   Windows doesn't have, and `bootstrap.sh` could not have finished:
   - **Without rsync** the engine folders are mirrored with `cp` and swapped in by renames, so a folder

@@ -258,3 +258,51 @@ def test_the_progress_line_on_a_closed_stderr_does_not_end_a_run(I, transcript, 
     stream.close()
     monkeypatch.setattr(sys, "stderr", stream)
     assert I.Indexer(FakeStore(), FakeEmbedder()).index_transcript(transcript) == 45
+
+
+class CountsNothing(FakeEmbedder):
+    """Has the real embedder's counters, and leaves them at 0."""
+    stats = {"truncated": 0, "failed": 0}
+
+
+def checkpoint_pass(I, tmp_path, monkeypatch, path, embedder):
+    """session_end's transcript pass on a scratch vectors.db, and what the verdict says about it."""
+    if isinstance(sys.modules.get("sqlite_vec"), SimpleNamespace):  # the fixture's stub
+        pytest.skip("needs sqlite_vec (the store's extension)")
+    import session_end
+    monkeypatch.setattr(session_end, "DB_PATH", tmp_path / "vectors.db")
+    monkeypatch.setattr(sys.modules["embedder"], "Embedder", lambda: embedder)
+    monkeypatch.setattr(I, "chunk_transcript", lambda *args, **kwargs: [
+        I.Chunk("transcript", c.source_path, c.start_line, c.end_line, c.text) for c in fake_chunks(*args, **kwargs)])
+    vec = session_end.vectorize_transcript(path)
+    return vec, session_end.not_indexed(vec, 0, [])
+
+
+def test_the_verdict_names_a_long_last_turn_that_is_held_back(I, tmp_path, monkeypatch, transcript):
+    """Its last chunk always fails and nothing comes after it, so the whole turn is kept for the next
+    run, every time. The embedder itself counts nothing here: the verdict must still not be OK."""
+    transcript.write_text("line 1\nline 2\nlong 25\n", encoding="utf-8", newline="\n")
+    for saved in (2, 0):
+        embedder = CountsNothing(fail={"line 3 part 24"})
+        vec, problems = checkpoint_pass(I, tmp_path, monkeypatch, transcript, embedder)
+        assert vec["chunks"] == saved
+        assert problems == ["25 transcript chunk(s) from line 3 on held back for the next run"]
+    transcript.write_text("line 1\nline 2\nlong 25\nline 4\n", encoding="utf-8", newline="\n")
+    vec, problems = checkpoint_pass(I, tmp_path, monkeypatch, transcript, CountsNothing(fail={"line 3 part 24"}))
+    assert (vec["chunks"], problems) == (25, [])  # something after it embeds: only that chunk is dropped
+
+
+def test_the_verdict_names_a_tail_held_back_over_several_batches(I, tmp_path, monkeypatch, transcript):
+    embedder = CountsNothing(fail={f"line {n}" for n in range(9, 46)})
+    vec, problems = checkpoint_pass(I, tmp_path, monkeypatch, transcript, embedder)
+    assert vec["chunks"] == 8
+    assert problems == ["37 transcript chunk(s) from line 9 on held back for the next run"]
+
+
+def test_an_indexer_forgets_the_held_back_tail_of_the_run_before(I, transcript):
+    indexer = I.Indexer(FakeStore(), FakeEmbedder(fail={"line 45"}))
+    indexer.index_transcript(transcript)
+    assert indexer.held_back == (1, 45)
+    indexer.embedder = FakeEmbedder()
+    indexer.index_transcript(transcript)
+    assert indexer.held_back is None
