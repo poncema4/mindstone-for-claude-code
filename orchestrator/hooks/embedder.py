@@ -142,7 +142,7 @@ class Embedder:
         for _ in range(5):
             try:
                 resp = client.embeddings.create(model=self.model, input=attempt)
-                return resp.data[0].embedding
+                return self._counted([resp.data[0].embedding])[0]
             except Exception as e:
                 msg = str(e).lower()
                 if "context length" in msg or "maximum context" in msg or "too long" in msg or " 400" in msg:
@@ -159,6 +159,12 @@ class Embedder:
         print("[embedder] embed still rejected after truncation; using zero vector",
               file=sys.stderr)
         return [0.0] * DEFAULT_DIMS
+
+    def _counted(self, vectors: list[list[float]]) -> list[list[float]]:
+        """The server's vectors. A zero vector is a failed embed also when it came with a 200.
+        A missing one raises before any of them is counted or used, so the caller can ask again."""
+        self.stats["failed"] += sum(is_failed_vector(v) for v in vectors)
+        return vectors
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
         """Embed a batch of strings. Returns a list of vectors (1:1 with input).
@@ -184,7 +190,7 @@ class Embedder:
                 batch.append(c)
             try:
                 resp = client.embeddings.create(model=self.model, input=batch)
-                out.extend(item.embedding for item in resp.data)
+                out.extend(self._counted([item.embedding for item in resp.data]))
             except Exception as e:
                 print(f"[embedder] batch embed failed ({str(e)[:100]}); "
                       f"retrying per-item", file=sys.stderr)
