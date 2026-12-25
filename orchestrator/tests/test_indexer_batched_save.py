@@ -224,3 +224,11 @@ def test_a_held_back_failed_tail_stops_the_run(I, transcript):
     assert I.Indexer(store, second).index_transcript(transcript) == 37
     assert second.embedded[:2] == ["line 9", "line 10"]
     assert [c.end_line for c in store.rows] == list(range(1, 46))
+
+
+def test_a_shorter_transcript_still_replaces_what_was_stored(I, transcript):
+    store = FakeStore()
+    I.Indexer(store, FakeEmbedder()).index_transcript(transcript)
+    transcript.write_text("new 1\nnew 2\nnew 3", encoding="utf-8", newline="\n")
+    I.Indexer(store, FakeEmbedder()).index_transcript(transcript)
+    assert [c.text for c in store.rows] == ["new 1", "new 2", "new 3"]

@@ -637,7 +637,10 @@ class Indexer:
         chunks = chunk_transcript(text, str(path))
         if not chunks:
             return 0
-        self.store.delete_by_source_path(str(path))
+        # Only a rebuild deletes. Nothing was stored at the check above, so any rows
+        # there now are batches another run has saved since.
+        if last_embedded:
+            self.store.delete_by_source_path(str(path))
         n = self._embed_and_store(chunks, f"{path.name} (full baseline)")
         self._log(f"  indexed transcript (full baseline): {path.name} → {n} chunks")
         return n

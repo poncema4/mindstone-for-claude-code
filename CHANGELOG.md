@@ -64,6 +64,10 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   - **A failed embed at the end of a batch stops the run.** Those chunks are held back for retry,
     as before; saving the next batch would have moved the resume point past them.
   Thanks to @poncema4 for finding that a stop inside a long turn lost the rest of it.
+- **A first index run no longer deletes what another run just saved** (`orchestrator/hooks/indexer.py`).
+  Two first runs of one transcript could overlap (a session start and a `/checkpoint`): one deleted
+  the other's first batch, and resume went on after that run's later lines. Only a rebuild deletes now.
+  Thanks to @poncema4 for this fix.
 - **MS4CC installs on Windows (Git Bash).** `install.sh` stopped at once without `rsync`, which Git for
   Windows doesn't have, and `bootstrap.sh` could not have finished:
   - **Without rsync** the engine folders are mirrored with `cp` and swapped in by renames, so a folder
