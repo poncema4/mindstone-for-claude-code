@@ -60,7 +60,8 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
     uses `openai`.
   - Proxy settings no longer apply to a server on this machine.
   - A local reply must hold exactly one usable vector for each text. They are matched by `index`, and
-    anything else counts as a failed embed, so a vector can't be stored with another text.
+    anything else counts as a failed embed, so a vector can't be stored with another text. A local
+    server whose replies leave out `index` is therefore treated as failed.
   Thanks to @poncema4 for this fix.
 - **A search for one source type takes one pass over the index** (`orchestrator/hooks/vectorstore.py`).
   `search()` filtered by type after the KNN, so a memory search on a store that is mostly transcript

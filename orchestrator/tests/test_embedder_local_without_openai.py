@@ -6,6 +6,7 @@ to the openai client and to ours and compare vectors, counters and messages."""
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
 import socket
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -49,12 +51,17 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, reply=lambda texts, n: rows(texts), host="127.0.0.1"):
         self.reply, self.requests, self.connections = reply, [], 0
+        self.closed = threading.Event()  # set once a connection was closed
         super().__init__((host, 0), Handler)
         threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
     def get_request(self):
         self.connections += 1
         return super().get_request()
+
+    def shutdown_request(self, request):
+        super().shutdown_request(request)
+        self.closed.set()
 
     @property
     def url(self):
@@ -90,6 +97,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
+            self.close_connection = "X-Close" in headers or self.close_connection
         except OSError:
             pass  # the client gave up first
 
@@ -147,7 +155,11 @@ def test_these_urls_are_local(no_openai, url):
 
 @pytest.mark.parametrize("url", ["https://api.openai.com/v1", "http://192.168.1.5:11434/v1",
                                  "http://127.0.0.1.example.com/v1", "http://localhost@example.com/v1",
-                                 "http://example.com/127.0.0.1", "http://[broken/v1"])
+                                 "http://example.com/127.0.0.1", "http://[broken/v1",
+                                 # On this machine, but openai handles these and http.client doesn't.
+                                 "http://user:pw@127.0.0.1:9/v1", "http://127.0.0.1:99999/v1",
+                                 "http://127.0.0.1:port/v1", "http://127.0.0.1:9/my models/v1",
+                                 "http://127.0.0.1:9/modèles/v1", "ftp://127.0.0.1:9/v1", "//127.0.0.1:9/v1"])
 def test_any_other_url_still_uses_openai(monkeypatch, url):
     fake = types.SimpleNamespace(OpenAI=lambda **kwargs: kwargs)
     monkeypatch.setitem(sys.modules, "openai", fake)
@@ -179,6 +191,43 @@ def test_proxy_settings_are_ignored(serve, no_openai, monkeypatch):
     monkeypatch.delenv("no_proxy", raising=False)
     assert embedder.Embedder(base_url=server.url).embed("abc") == vector("abc")
     assert len(server.requests) == 1 and not proxy.requests
+
+
+def test_an_impossible_port_is_a_counted_failure(slept, capsys):
+    pytest.importorskip("openai")
+    e = embedder.Embedder(base_url="http://127.0.0.1:99999/v1")
+    assert e.embed("a") == ZERO and e.embed_batch(["a", "b"]) == [ZERO, ZERO]
+    assert e.stats == {"truncated": 0, "failed": 3}
+    assert "using zero vector" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- the API key is never printed
+
+KEY = "sk-madeup-LOCALKEY-0001"
+
+
+@pytest.mark.parametrize("key", [KEY + "\r", KEY + "\n", KEY + "\r\n", "\n" + KEY, "sk-madeup\n-LOCALKEY-0001",
+                                 "sk-madeup\n -LOCALKEY-0001", KEY + "\0", KEY + "é", KEY + "\u2026"], ids=ascii)
+def test_a_key_that_cannot_be_sent_is_a_failure_that_does_not_print_it(serve, no_openai, slept, capsys, key):
+    s = serve()
+    e = embedder.Embedder(base_url=s.url, api_key=key)
+    assert e.embed("hello") == ZERO and e.embed_batch(["a", "b"]) == [ZERO, ZERO]
+    assert e.stats == {"truncated": 0, "failed": 3} and not s.requests
+    with pytest.raises(Exception) as caught:
+        e._client_or_init().embeddings.create(model="m", input="hello")
+    chain, error = "", caught.value
+    while error:
+        chain, error = chain + repr(error) + repr(vars(error)), error.__cause__ or error.__context__
+    printed = capsys.readouterr().err + "".join(traceback.format_exception(caught.value)) + chain
+    assert "using zero vector" in printed
+    assert "madeup" not in printed and "LOCALKEY" not in printed and "\u2026" not in printed
+
+
+def test_a_key_the_server_repeats_is_not_printed(serve, no_openai, capsys):
+    s = serve(lambda texts, n: error(401, f"Invalid proxy key: {KEY}"))
+    assert embedder.Embedder(base_url=s.url, api_key=KEY).embed_batch(["a"]) == [ZERO]
+    err = capsys.readouterr().err
+    assert "Error code: 401 - Invalid proxy key: [REDACTED]" in err and "LOCALKEY" not in err
 
 
 # ---------------------------------------------------------------- the reply
@@ -321,6 +370,66 @@ def test_connection_refused(no_openai, slept, capsys):
     assert e.embed("a") == ZERO
     assert e.stats == {"truncated": 0, "failed": 1} and slept == [0.5, 1.0]
     assert "Connection error." in capsys.readouterr().err
+
+
+@pytest.fixture
+def connects(monkeypatch):
+    """Every connection the client opens, or tries to."""
+    made, real = [], http.client.HTTPConnection.connect
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", lambda self: (made.append(1), real(self))[1])
+    return made
+
+
+def _closes_after_first(then):
+    """The first reply is fine, and the server then closes the connection without saying so."""
+    def reply(texts, n):
+        return (200, {"data": rows(texts)}, {"X-Close": "1"}) if n == 1 else then(texts, n)
+    return reply
+
+
+def test_a_connection_closed_while_idle_costs_no_attempt(serve, no_openai, slept):
+    s = serve(_closes_after_first(lambda texts, n: rows(texts)))
+    e = embedder.Embedder(base_url=s.url)
+    assert e.embed("a") == vector("a") and s.closed.wait(5)
+    assert e.embed("bb") == vector("bb")
+    assert slept == [] and s.connections == 2 and e.stats["failed"] == 0
+
+
+def test_a_stale_connection_and_then_a_busy_server(serve, no_openai, slept):
+    s = serve(_closes_after_first(lambda texts, n: error(503, "busy") if n <= 3 else rows(texts)))
+    e = embedder.Embedder(base_url=s.url)
+    assert e.embed("a") == vector("a") and s.closed.wait(5)
+    assert e.embed("bb") == vector("bb")
+    assert slept == [0.5, 1.0] and len(s.requests) == 4
+
+
+def test_a_server_that_went_down_after_a_call_is_tried_three_times(serve, no_openai, slept, connects):
+    s = serve(_closes_after_first(lambda texts, n: rows(texts)))
+    e = embedder.Embedder(base_url=s.url)
+    assert e.embed("a") == vector("a") and s.closed.wait(5)
+    s.shutdown()
+    s.server_close()
+    connects.clear()
+    assert e.embed("bb") == ZERO
+    assert len(connects) == 3 and slept == [0.5, 1.0] and e.stats["failed"] == 1
+
+
+def test_a_reused_connection_that_drops_after_the_reply_began_uses_an_attempt(serve, no_openai, slept):
+    cut = {"Content-Length": "999999"}
+    s = serve(lambda texts, n: (200, b"{", {**cut, "X-Close": "1"}) if n == 2 else rows(texts))
+    e = embedder.Embedder(base_url=s.url)
+    assert e.embed("a") == vector("a") and e.embed("bb") == vector("bb")
+    assert slept == [0.5]
+
+
+def test_a_timeout_on_a_reused_connection_is_not_repeated(serve, no_openai, slept, monkeypatch):
+    monkeypatch.setattr(embedder, "LOCAL_READ_TIMEOUT", 0.3)
+    release = threading.Event()
+    s = serve(lambda texts, n: rows(texts) if n == 1 else release.wait(5) and None)
+    e = embedder.Embedder(base_url=s.url)
+    assert e.embed("a") == vector("a") and e.embed("bb") == ZERO
+    release.set()
+    assert len(s.requests) == 1 + 3
 
 
 def test_a_server_that_does_not_answer_times_out(serve, no_openai, slept, capsys, monkeypatch):

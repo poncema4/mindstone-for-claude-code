@@ -3,9 +3,9 @@
 Uses Ollama's OpenAI-compatible /v1/embeddings endpoint. No API key required
 for the default local-Ollama setup. A server on this machine is called with the
 standard library: every prompt runs a new hook process, and importing the openai
-package there takes seconds. Any other base URL uses the openai package. Scrubs obvious secret-shaped tokens from
-text before sending, so accidental key leaks in transcripts don't end up
-embedded in the vector store.
+package there takes seconds. Any other base URL uses the openai package. Scrubs obvious
+secret-shaped tokens from text before sending, so accidental key leaks in
+transcripts don't end up embedded in the vector store.
 
 Usage:
     from embedder import Embedder
@@ -97,10 +97,19 @@ from textclean import no_lone_surrogates  # noqa: E402
 # ---------------------------------------------------------------------------
 
 def _is_local(base_url: str) -> bool:
+    """A plain URL of a server on this machine. One with a login, a bad port, or a character that
+    needs escaping is left to openai, which handles those."""
     try:
-        return urlsplit(base_url).hostname in ("127.0.0.1", "localhost", "::1")
+        url = urlsplit(base_url)
+        url.port  # raises when it isn't a port number
     except ValueError:
         return False
+    return (url.hostname in ("127.0.0.1", "localhost", "::1") and url.scheme in ("http", "https")
+            and "@" not in url.netloc and _header_safe(base_url) and " " not in base_url)
+
+
+def _header_safe(text: str) -> bool:
+    return text.isascii() and text.isprintable()
 
 
 class _LocalClient:
@@ -114,12 +123,16 @@ class _LocalClient:
         url = urlsplit(base_url)
         https = url.scheme == "https"
         self.embeddings = self
+        self._api_key = api_key
         self._path = url.path.rstrip("/") + "/embeddings"
         self._headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         self._conn = (http.client.HTTPSConnection if https else http.client.HTTPConnection)(
             url.hostname, url.port or (443 if https else 80), timeout=LOCAL_CONNECT_TIMEOUT)
 
     def create(self, model: str, input: str | list[str]):
+        if not _header_safe(self._api_key):
+            # Checked here because http.client's own error prints the header, key included.
+            raise ValueError("the API key holds a line break or another character a header can't carry")
         body = json.dumps({"model": model, "input": input, "encoding_format": "base64"},
                           ensure_ascii=False).encode("utf-8")
         for wait in (*LOCAL_RETRY_WAITS, None):
@@ -143,12 +156,15 @@ class _LocalClient:
 
     def _post(self, body: bytes) -> tuple[int, float, bytes]:
         """(status, Retry-After in seconds or 0, body)."""
+        reused = self._conn.sock is not None
         try:
-            if self._conn.sock is None:
-                self._conn.connect()
-                self._conn.sock.settimeout(LOCAL_READ_TIMEOUT)
-            self._conn.request("POST", self._path, body, self._headers)
-            resp = self._conn.getresponse()
+            try:
+                resp = self._send(body)
+            except ConnectionError:  # never a timeout: that would double the wait
+                if not reused:
+                    raise
+                self._conn.close()  # the server had closed it since the last call
+                resp = self._send(body)
             raw = resp.read()
         except BaseException:
             self._conn.close()  # a half-done exchange can't be reused
@@ -159,13 +175,21 @@ class _LocalClient:
             retry_after = 0.0
         return resp.status, retry_after, raw
 
-    @staticmethod
-    def _error_text(status: int, raw: bytes) -> str:
+    def _send(self, body: bytes) -> http.client.HTTPResponse:
+        if self._conn.sock is None:
+            self._conn.connect()
+            self._conn.sock.settimeout(LOCAL_READ_TIMEOUT)
+        self._conn.request("POST", self._path, body, self._headers)
+        return self._conn.getresponse()
+
+    def _error_text(self, status: int, raw: bytes) -> str:
         try:
             body = json.loads(raw)
             message = body.get("error", body).get("message")
         except (ValueError, AttributeError):
             message = None
+        if isinstance(message, str) and len(self._api_key) >= 8:  # not a placeholder like "ollama"
+            message = message.replace(self._api_key, "[REDACTED]")
         return f"Error code: {status}" + (f" - {message}" if message and isinstance(message, str) else "")
 
     @staticmethod
