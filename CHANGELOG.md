@@ -51,6 +51,17 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   The transcripts aren't changed, and the snapshot keeps every old chunk.
 
 ### Fixed
+- **A local embedding server is called without the `openai` package** (`orchestrator/hooks/embedder.py`).
+  Every prompt runs a new hook process, and each one imported `openai` before it could search memory:
+  about 4 s for the import and 3.5 s for the client and its first request on one Windows laptop, where
+  the same request with the standard library takes about 0.35 s. When the base URL is `127.0.0.1`,
+  `localhost` or `::1`, the standard library now sends it.
+  - The retries and timeouts are the `openai` defaults, as before. Any other base URL still
+    uses `openai`.
+  - Proxy settings no longer apply to a server on this machine.
+  - A local reply must hold exactly one usable vector for each text. They are matched by `index`, and
+    anything else counts as a failed embed, so a vector can't be stored with another text.
+  Thanks to @poncema4 for this fix.
 - **A search for one source type takes one pass over the index** (`orchestrator/hooks/vectorstore.py`).
   `search()` filtered by type after the KNN, so a memory search on a store that is mostly transcript
   chunks scanned the whole index again with a larger k, up to 5 more times, and still returned

@@ -1,7 +1,9 @@
 """Local embedding client (Ollama nomic-embed-text) with secret scrubbing.
 
 Uses Ollama's OpenAI-compatible /v1/embeddings endpoint. No API key required
-for the default local-Ollama setup. Scrubs obvious secret-shaped tokens from
+for the default local-Ollama setup. A server on this machine is called with the
+standard library: every prompt runs a new hook process, and importing the openai
+package there takes seconds. Any other base URL uses the openai package. Scrubs obvious secret-shaped tokens from
 text before sending, so accidental key leaks in transcripts don't end up
 embedded in the vector store.
 
@@ -29,12 +31,20 @@ rest. See orchestrator/memory/project_scri_vectorization_failure_2026-05-21.md.
 
 from __future__ import annotations
 
+import base64
+import http.client
+import json
+import math
 import os
 import re
+import struct
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 
-# Lazy import — we only need openai when actually embedding.
+# Lazy import: openai is only needed for a server on another machine.
 _openai = None
 
 def _get_openai():
@@ -52,6 +62,13 @@ DEFAULT_MODEL = "nomic-embed-text"
 DEFAULT_DIMS = 768
 DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1"
 BATCH_SIZE = 64      # conservative batch keeps local Ollama responsive
+
+# For a server on this machine: the openai client's own defaults, so a busy or slow
+# Ollama gets as long as it always did. Seconds; one wait before each retry.
+LOCAL_CONNECT_TIMEOUT = 5.0
+LOCAL_READ_TIMEOUT = 600.0
+LOCAL_RETRY_WAITS = (0.5, 1.0)
+RETRY_AFTER_MAX = 120.0
 
 # Hard input ceiling of the active embedding model, in tokens. nomic-embed-text
 # via Ollama enforces its trained 2048-token context (see module docstring).
@@ -74,6 +91,106 @@ API_KEY_FILE = Path.home() / ".config" / "openai-api-key"  # only consulted if b
 # re-exported here for existing importers (`from embedder import scrub`).
 from scrubber import SECRET_PATTERNS, scrub  # noqa: E402,F401
 from textclean import no_lone_surrogates  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Client for a server on this machine
+# ---------------------------------------------------------------------------
+
+def _is_local(base_url: str) -> bool:
+    try:
+        return urlsplit(base_url).hostname in ("127.0.0.1", "localhost", "::1")
+    except ValueError:
+        return False
+
+
+class _LocalClient:
+    """The one openai call we use, `client.embeddings.create(model=, input=)`, without openai.
+
+    Error texts are the openai client's ("Error code: 400 - ..."), because _embed_one_safe decides
+    by them. http.client never looks up a proxy. The connection is kept open between calls.
+    """
+
+    def __init__(self, api_key: str, base_url: str):
+        url = urlsplit(base_url)
+        https = url.scheme == "https"
+        self.embeddings = self
+        self._path = url.path.rstrip("/") + "/embeddings"
+        self._headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        self._conn = (http.client.HTTPSConnection if https else http.client.HTTPConnection)(
+            url.hostname, url.port or (443 if https else 80), timeout=LOCAL_CONNECT_TIMEOUT)
+
+    def create(self, model: str, input: str | list[str]):
+        body = json.dumps({"model": model, "input": input, "encoding_format": "base64"},
+                          ensure_ascii=False).encode("utf-8")
+        for wait in (*LOCAL_RETRY_WAITS, None):
+            try:
+                status, retry_after, raw = self._post(body)
+            except TimeoutError:
+                error = TimeoutError("Request timed out.")
+            except (OSError, http.client.HTTPException):
+                error = ConnectionError("Connection error.")
+            else:
+                if 200 <= status < 300:
+                    return self._parse(raw, 1 if isinstance(input, str) else len(input))
+                error = RuntimeError(self._error_text(status, raw))
+                if status < 500 and status not in (408, 409, 429):
+                    raise error
+                if wait is not None and 0 < retry_after <= RETRY_AFTER_MAX:
+                    wait = retry_after
+            if wait is None:
+                raise error
+            time.sleep(wait)
+
+    def _post(self, body: bytes) -> tuple[int, float, bytes]:
+        """(status, Retry-After in seconds or 0, body)."""
+        try:
+            if self._conn.sock is None:
+                self._conn.connect()
+                self._conn.sock.settimeout(LOCAL_READ_TIMEOUT)
+            self._conn.request("POST", self._path, body, self._headers)
+            resp = self._conn.getresponse()
+            raw = resp.read()
+        except BaseException:
+            self._conn.close()  # a half-done exchange can't be reused
+            raise
+        try:
+            retry_after = float(resp.getheader("Retry-After", 0))
+        except ValueError:  # a date
+            retry_after = 0.0
+        return resp.status, retry_after, raw
+
+    @staticmethod
+    def _error_text(status: int, raw: bytes) -> str:
+        try:
+            body = json.loads(raw)
+            message = body.get("error", body).get("message")
+        except (ValueError, AttributeError):
+            message = None
+        return f"Error code: {status}" + (f" - {message}" if message and isinstance(message, str) else "")
+
+    @staticmethod
+    def _parse(raw: bytes, count: int):
+        """The reply's vectors in input order. Anything but exactly one usable vector per input is
+        an error, so a vector can never be stored with another input's text."""
+        try:
+            rows = json.loads(raw)["data"]
+            vectors = {row["index"]: _floats(row["embedding"]) for row in rows}
+            if len(rows) != count:
+                raise ValueError("wrong number of rows")
+            return SimpleNamespace(data=[SimpleNamespace(embedding=vectors[i]) for i in range(count)])
+        except Exception as e:
+            # Fixed text: the parser's own may hold " 400" ("column 400"), which means "too long" above.
+            raise ValueError("malformed embeddings reply") from e
+
+
+def _floats(value) -> list[float]:
+    """A vector sent as base64 32-bit floats (what we ask for) or as a JSON list (older Ollama)."""
+    if isinstance(value, str):
+        packed = base64.b64decode(value, validate=True)
+        value = list(struct.unpack(f"<{len(packed) // 4}f", packed))
+    if not value or not all(map(math.isfinite, value)):
+        raise ValueError("not a vector")
+    return value
 
 # ---------------------------------------------------------------------------
 # Embedder
@@ -113,8 +230,8 @@ class Embedder:
 
     def _client_or_init(self):
         if self._client is None:
-            openai = _get_openai()
-            self._client = openai.OpenAI(api_key=self.api_key, base_url=self.base_url)
+            make = _LocalClient if _is_local(self.base_url) else _get_openai().OpenAI
+            self._client = make(api_key=self.api_key, base_url=self.base_url)
         return self._client
 
     def embed(self, text: str) -> list[float]:
