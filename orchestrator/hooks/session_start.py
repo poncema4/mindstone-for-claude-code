@@ -1012,8 +1012,40 @@ def cap_handoff(content: str, room: int) -> str:
             f"They are in `{HANDOFF_PATH}`; read them there before acting on it.]\n\n{tail}")
 
 
-def kick_deferred_embed() -> None:
-    """After a compaction, embed the most-recent ARCHIVED (pre-compaction)
+# A per-session archive is exactly <uuid>.jsonl. Legacy dated copies
+# (YYYY-MM-DD__<uuid>.jsonl) are throwaway paths the DB has never indexed, and
+# recall_usage.jsonl (appended on every recall) is not a transcript at all:
+# picking either by mtime would re-embed from scratch or index nothing and log OK.
+_SESSION_ARCHIVE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$", re.I)
+
+
+def newest_session_archive(transcripts_dir: Path) -> Path | None:
+    archives = sorted(
+        (p for p in transcripts_dir.glob("*.jsonl") if _SESSION_ARCHIVE.match(p.name)),
+        key=lambda p: p.stat().st_mtime, reverse=True,
+    )
+    return archives[0] if archives else None
+
+
+def archive_to_embed(transcripts_dir: Path, hook_input: dict) -> tuple[Path | None, str]:
+    """The archive of the session this hook runs for, or the newest one when that session has
+    none, and which of the two it is. PreCompact names an archive after transcript_path, so that
+    comes before session_id. Two sessions can share one install, so the newest archive can be the
+    other one's."""
+    why = "the hook got no usable session id"
+    for field, name in (("transcript_path", Path(str(hook_input.get("transcript_path") or "")).stem),
+                        ("session_id", str(hook_input.get("session_id") or ""))):
+        if _SESSION_ARCHIVE.match(f"{name}.jsonl"):
+            own = transcripts_dir / f"{name}.jsonl"
+            if own.is_file():
+                return own, f"this session's archive, by {field}"
+            why = f"session {name} has no archive"
+    return newest_session_archive(transcripts_dir), f"the newest archive, {why}"
+
+
+def kick_deferred_embed(hook_input: dict) -> None:
+    """After a compaction, embed this session's ARCHIVED (pre-compaction)
     transcript in a detached background process — "embed after compact".
 
     Post-compaction the live JSONL is the compacted summary (full texture gone),
@@ -1026,17 +1058,9 @@ def kick_deferred_embed() -> None:
     swallowed — a failed embed must never block session start.
     """
     try:
-        # Only consider stable per-session archives (<uuid>.jsonl). Skip any
-        # legacy dated copies (YYYY-MM-DD__<uuid>.jsonl) — those are throwaway
-        # paths the DB has never indexed, so picking one would re-embed the whole
-        # session from scratch. The "__" infix is unique to the dated scheme.
-        archives = sorted(
-            (p for p in TRANSCRIPTS_DIR.glob("*.jsonl") if "__" not in p.name),
-            key=lambda p: p.stat().st_mtime, reverse=True,
-        )
-        if not archives:
+        archive, which = archive_to_embed(TRANSCRIPTS_DIR, hook_input)
+        if archive is None:
             return
-        archive = archives[0]
         # index_transcript() takes a Path (it calls path.exists()/path.read_text());
         # passing a bare str crashes with AttributeError. Wrap in Path(). Errors are
         # caught and printed so a failed embed leaves a trace in the log below — a
@@ -1061,7 +1085,7 @@ def kick_deferred_embed() -> None:
             "    sys.exit(1)\n"
         ).format(
             hooks=str(HOOK_FILE.parent), db=str(DB_PATH),
-            arc=str(archive), arcname=archive.name,
+            arc=str(archive), arcname=f"{archive.name} ({which})",
         )
         # Route the detached child's stderr to a log file (not DEVNULL) so both the
         # success line and any traceback are visible after the fact. The parent
@@ -2009,7 +2033,7 @@ def main():
     # /checkpoint + session_end path owns embedding, so kicking it here would be
     # redundant work on the critical path.
     if source == "compact" and (not page or page[0] == 1):
-        kick_deferred_embed()  # once, not once per page
+        kick_deferred_embed(hook_input)  # once, not once per page
 
     if page:
         k, n = page

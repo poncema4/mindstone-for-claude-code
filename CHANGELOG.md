@@ -80,6 +80,15 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
     is lost because the new file is damaged, counts as scanned instead of being counted again, and
     the Stop hook says so. New text is counted as before.
   - `hit_counter_audit.py --seed-watermarks` uses the new file too.
+- **A deleted memory leaves the index, and the embed after a compaction takes the right transcript**
+  (part of #111). The chunks of a deleted memory stayed in the store and could be recalled forever.
+  `/checkpoint` now removes them at the second checkpoint that finds the file missing. It removes none
+  when the memory folder can't be read or is empty, or when the file is still there under the stored
+  path in other letter case. If they can't be removed, the checkpoint says so and isn't OK.
+  The embed that runs after a compaction took the newest `*.jsonl`, which could be `recall_usage.jsonl`
+  or, with two sessions on one install, the other session's archive. It now takes the archive of the
+  session that compacted, and the newest session archive only when that one has none.
+  `.deferred-embed.log` says which of the two was taken.
   Thanks to @poncema4 for this fix.
 - **MS4CC installs on Windows (Git Bash).** `install.sh` stopped at once without `rsync`, which Git for
   Windows doesn't have, and `bootstrap.sh` could not have finished:

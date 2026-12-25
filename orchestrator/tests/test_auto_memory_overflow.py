@@ -555,7 +555,7 @@ def orch(tmp_path, monkeypatch, env):
                         ("HANDOFF_PATH", tmp_path / "transcripts" / ".handoff.md"),
                         ("PAGE_SHARE_DIR", tmp_path / "share")):
         monkeypatch.setattr(ss, name, value)
-    monkeypatch.setattr(ss, "kick_deferred_embed", lambda: None)
+    monkeypatch.setattr(ss, "kick_deferred_embed", lambda hook_input: None)
     lines = fixed_lines(120, 249)  # lines 95-120 (26 lines, 6,500 bytes) fit the block's page
     lines[114] = "- SECRET-MARKER-7f3a must never reach a log ".ljust(249, "x")
     write_index(config, project, lines)
@@ -600,7 +600,7 @@ def mutant(tmp_path, monkeypatch, old: str, new: str):
     for name in ("IDENTITY_FILE", "USER_FILE", "LOG_FILE", "MEMORY_DIR", "HANDOFF_PATH", "PAGE_SHARE_DIR",
                  "AUTO_MEMORY_MANAGED_SETTINGS"):
         monkeypatch.setattr(m, name, getattr(ss, name))
-    monkeypatch.setattr(m, "kick_deferred_embed", lambda: None)
+    monkeypatch.setattr(m, "kick_deferred_embed", lambda hook_input: None)
     return m
 
 

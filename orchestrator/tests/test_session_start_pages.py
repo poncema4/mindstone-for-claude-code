@@ -96,7 +96,7 @@ def orch(tmp_path, monkeypatch):
     monkeypatch.setattr(ss, "HANDOFF_PATH", tmp_path / "transcripts" / ".handoff.md")
     monkeypatch.setattr(ss, "PAGE_SHARE_DIR", tmp_path / "share")
     kicks = []
-    monkeypatch.setattr(ss, "kick_deferred_embed", lambda: kicks.append(1))
+    monkeypatch.setattr(ss, "kick_deferred_embed", kicks.append)
 
     def run(argv, source="startup"):
         monkeypatch.setattr(ss, "PAGE_BUDGET", None)

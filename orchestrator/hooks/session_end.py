@@ -268,7 +268,8 @@ def _memory_body_hash(path: Path) -> str:
 
 def _load_index_state() -> dict:
     try:
-        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) else {}
     except Exception:
         return {}
 
@@ -280,6 +281,43 @@ def _save_index_state(state: dict) -> None:
         tmp.replace(STATE_PATH)
     except Exception as e:
         print(f"[session_end] Could not save memory-index state: {e}", file=sys.stderr)
+
+
+def prune_deleted_memory_chunks(store, memory_dir: Path, stored_paths, live: set[str]) -> int:
+    """Delete stored chunks of memory files that no longer exist. Returns files pruned.
+
+    Dropping a deleted file's hash entry left its chunks in the store, so a
+    deleted memory stayed recallable forever (#111: design_synapse.md, deleted,
+    still had 4 chunks). Judged against the SAME `live` snapshot the hash state
+    was filtered with, so state and chunks always agree: re-checking the disk
+    alone would race a non-atomic save or a git stash, deleting chunks whose hash
+    is still recorded, and the file would never be re-embedded. Only paths
+    directly under memory_dir are considered.
+
+    The disk is checked as well, and only "no such file" counts as deleted: a path
+    stored in other letter case is not in `live` but still names a real file. An
+    empty `live` is a folder that could not be read (glob hides the error), not a
+    store whose every memory was deleted, so nothing is pruned.
+    """
+    pruned = 0
+    if not live:
+        return pruned
+    for sp in stored_paths:
+        if Path(sp).parent == memory_dir and sp not in live and _is_gone(sp):
+            store.delete_by_source_path(sp)
+            pruned += 1
+    return pruned
+
+
+def _is_gone(path: str) -> bool:
+    """True only when the system says there is no such file; a link counts as there."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
@@ -340,6 +378,7 @@ def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
 
         idx = Indexer(store, embedder, verbose=False)
         state = _load_index_state()
+        known = set(state)  # the memories the last checkpoint saw
         files_reindexed = 0
         chunks_added = 0
         for p in sorted(MEMORY_DIR.glob("*.md")):
@@ -375,12 +414,22 @@ def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
                 print(f"[session_end] Failed to re-index {p.name}: {e}", file=sys.stderr)
                 errors.append(f"{p.name}: {(str(e) or type(e).__name__)[:200]}")
 
-        # Drop state entries for deleted memory files.
+        # Drop state entries for deleted memory files, and their chunks. A file that still had
+        # an entry is missing for the first time: its chunks go at the next checkpoint, so a
+        # folder that is only briefly incomplete loses none. When the last checkpoint's state is
+        # lost, a first miss can't be told from a second one, so nothing is pruned.
         live = {str(p) for p in MEMORY_DIR.glob("*.md")}
-        # The old scan offsets stay until the Stop hook has taken them over.
-        state = {k: v for k, v in state.items()
-                 if k in live or (k == _OLD_OFFSETS_KEY and not HIT_OFFSETS_PATH.exists())}
+        if live:  # none at all means the folder could not be read, not that every memory is gone
+            # The old scan offsets stay until the Stop hook has taken them over.
+            state = {k: v for k, v in state.items()
+                     if k in live or (k == _OLD_OFFSETS_KEY and not HIT_OFFSETS_PATH.exists())}
         _save_index_state(state)
+        try:
+            if known & live:
+                prune_deleted_memory_chunks(store, MEMORY_DIR, stored.keys() - known, live)
+        except Exception as e:
+            print(f"[session_end] Could not prune deleted memories' chunks ({e})", file=sys.stderr)
+            errors.append(f"chunks of deleted memories not removed: {(str(e) or type(e).__name__)[:200]}")
 
         return (
             files_reindexed,
