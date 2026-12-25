@@ -15,6 +15,7 @@ import pytest
 HOOKS = Path(__file__).resolve().parents[1] / "hooks"
 sys.path.insert(0, str(HOOKS))
 
+import embedder  # noqa: E402
 import recall_usage  # noqa: E402
 import user_prompt_submit as ups  # noqa: E402
 
@@ -76,9 +77,9 @@ def test_many_notices_alone_are_still_a_notice():
 
 @pytest.fixture
 def wired(monkeypatch, tmp_path):
-    """main() with stdin, the watchdog, the handoff check and recall replaced by recorders,
-    and the usage log redirected to a temp file."""
-    calls = {"recall": 0, "watchdog": 0, "handoff": 0}
+    """main() with stdin, the watchdog, the handoff check, the embedder and recall replaced by
+    recorders, and the usage log redirected to a temp file."""
+    calls = {"recall": 0, "watchdog": 0, "handoff": 0, "vector": [1.0]}
     db = tmp_path / "vectors.db"
     db.write_bytes(b"")
     monkeypatch.setattr(ups, "DB_PATH", db)
@@ -100,6 +101,7 @@ def wired(monkeypatch, tmp_path):
         return []
 
     monkeypatch.setitem(sys.modules, "recall", types.SimpleNamespace(recall=fake_recall))
+    monkeypatch.setattr(embedder, "Embedder", lambda: types.SimpleNamespace(embed_within=lambda text, s: calls["vector"]))
 
     def run(prompt):
         monkeypatch.setattr(ups, "read_hook_input", lambda: {"prompt": prompt, "session_id": "t"})
@@ -142,6 +144,13 @@ def test_people_still_get_recall_and_no_skip_line(wired, prompt):
     run(prompt)
     assert calls["recall"] >= 1
     assert skips() == []
+
+
+def test_a_prompt_that_could_not_be_embedded_is_not_searched_for(wired, capsys):
+    calls, run, skips = wired
+    calls["vector"] = [0.0]
+    run(PERSON)
+    assert calls["recall"] == 0 and capsys.readouterr().out == ""
 
 
 def test_the_handoff_directive_still_fires_on_a_task_notice(wired, monkeypatch, capsys):

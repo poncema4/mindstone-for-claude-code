@@ -51,6 +51,18 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   The transcripts aren't changed, and the snapshot keeps every old chunk.
 
 ### Fixed
+- **A prompt no longer waits for an index run** (#200). A checkpoint, or the re-index after a compaction,
+  sent the local embedding server 64 texts at a time, and the prompt hook's own short embed waited
+  behind them: 112 s, 197 s and 394 s were seen on one laptop. Claude Code stops the hook at about
+  30 s, and that prompt then got no memories.
+  - **Indexing gives way** (`orchestrator/hooks/embedder.py`). A server on this machine gets 2 texts
+    per request, with a rest in between of a tenth of the time the last request took. Its timeouts
+    and retries are as before, and so is the batch size for a server on another machine.
+  - **The hook has a limit** (`orchestrator/hooks/user_prompt_submit.py`). It embeds the prompt once
+    instead of twice, and after 10 s in all the prompt goes on without recalled memories.
+  Against a test server that answers one request at a time, a prompt waited 1.0 s at worst instead of
+  22.7 s, and the index run took 8% longer.
+  Thanks to @poncema4 for this fix.
 - **A local embedding server is called without the `openai` package** (`orchestrator/hooks/embedder.py`).
   Every prompt runs a new hook process, and each one imported `openai` before it could search memory:
   about 4 s for the import and 3.5 s for the client and its first request on one Windows laptop, where

@@ -234,10 +234,10 @@ def test_a_key_the_server_repeats_is_not_printed(serve, no_openai, capsys):
 
 def test_vectors_keep_the_input_order_across_batches_on_one_connection(serve, no_openai):
     s = serve()
-    texts = [f"text {'x' * i} é" for i in range(embedder.BATCH_SIZE + 6)]
+    texts = [f"text {'x' * i} é" for i in range(2 * embedder.LOCAL_BATCH_SIZE + 1)]
     e = embedder.Embedder(base_url=s.url + "/", api_key="k")
     assert e.embed_batch(texts) == [vector(t) for t in texts]
-    assert [len(i) for i in s.inputs] == [embedder.BATCH_SIZE, 6]
+    assert [len(i) for i in s.inputs] == [embedder.LOCAL_BATCH_SIZE] * 2 + [1]
     assert s.connections == 1
     assert e.stats == {"truncated": 0, "failed": 0}
     assert s.requests[0]["path"] == "/v1/embeddings"
@@ -247,7 +247,7 @@ def test_vectors_keep_the_input_order_across_batches_on_one_connection(serve, no
 
 def test_rows_in_another_order_are_matched_by_index(serve, no_openai):
     s = serve(lambda texts, n: rows(texts)[::-1])
-    assert embedder.Embedder(base_url=s.url).embed_batch(["a", "bb", "ccc"]) == [vector(t) for t in ("a", "bb", "ccc")]
+    assert embedder.Embedder(base_url=s.url).embed_batch(["a", "bb"]) == [vector("a"), vector("bb")]
     assert len(s.requests) == 1
 
 
@@ -280,8 +280,9 @@ BAD_REPLIES = {
 
 
 @pytest.mark.parametrize("bad", BAD_REPLIES.values(), ids=BAD_REPLIES)
-def test_a_malformed_reply_is_a_failure(serve, no_openai, slept, capsys, bad):
+def test_a_malformed_reply_is_a_failure(serve, no_openai, slept, capsys, monkeypatch, bad):
     """The batch is retried one by one; what is still malformed is a zero vector, never another text's."""
+    monkeypatch.setattr(embedder, "LOCAL_BATCH_SIZE", 3)
     s = serve(lambda texts, n: bad(rows(texts)) if n == 1 or texts == ["bb"] else rows(texts))
     e = embedder.Embedder(base_url=s.url)
     assert e.embed_batch(["a", "bb", "ccc"]) == [vector("a"), ZERO, vector("ccc")]

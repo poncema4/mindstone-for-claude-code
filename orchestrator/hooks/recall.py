@@ -32,8 +32,10 @@ def recall(
     mmr: bool = True,
     mmr_lambda: float = 0.7,
     db_path: Path = DEFAULT_DB,
+    query_vec: list[float] | None = None,
 ) -> list[dict]:
-    """Semantic search over the vector store.
+    """Semantic search over the vector store. `query_vec` is the query's vector when the
+    caller has embedded it already.
 
     Returns a list of result dicts with keys:
       chunk_id, source_type, source_path, start_line, end_line,
@@ -43,8 +45,8 @@ def recall(
         return []  # Vector store not built yet — graceful no-op
     store = VectorStore(db_path)
     store.init_schema()
-    embedder = Embedder()
-    query_vec = embedder.embed(query)
+    if query_vec is None:
+        query_vec = Embedder().embed(query)
     return store.search(
         query_vec,
         k=k,

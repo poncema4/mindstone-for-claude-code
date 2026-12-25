@@ -80,6 +80,11 @@ MAX_CHARS_PER_CHUNK = 800
 # an already-chosen set. Final injection stays capped at TOP_K_MEMORY.
 CANDIDATE_K_MEMORY = 12
 
+# How long the prompt may wait for its embed, in seconds, retries included. The embedding server can
+# be busy with an index run or be loading its model, and Claude Code stops this hook at about 30 s.
+# After this the prompt goes on without recalled memories.
+QUERY_EMBED_SECONDS = 10.0
+
 # ---------------------------------------------------------------------------
 # Intra-session archive watchdog
 # ---------------------------------------------------------------------------
@@ -463,6 +468,7 @@ def main():
 
     # Lazy-import so the hook is cheap when idle
     try:
+        from embedder import Embedder, is_failed_vector
         from recall import recall
     except Exception as e:
         print(f"[user_prompt_submit] recall unavailable ({e})", file=sys.stderr)
@@ -484,6 +490,15 @@ def main():
     except Exception:
         recall_usage = None
 
+    # Embedded once for both searches below. Without a vector there is nothing to search with.
+    try:
+        query_vec = Embedder().embed_within(prompt, QUERY_EMBED_SECONDS)
+    except Exception as e:
+        oscompat.print_stderr(f"[user_prompt_submit] query embed failed ({e})")
+        return
+    if is_failed_vector(query_vec):
+        return  # the embedder has said why on stderr
+
     # Retrieve a WIDER memory candidate pool than we inject, so authority can pull a
     # high-`prevented` memory INTO the top-K rather than only reordering an already-
     # chosen set. Transcript hits carry no frontmatter, so they stay pure-similarity.
@@ -495,6 +510,7 @@ def main():
             mmr=True,
             mmr_lambda=MMR_LAMBDA,
             db_path=DB_PATH,
+            query_vec=query_vec,
         )
     except Exception as e:
         print(f"[user_prompt_submit] memory recall failed ({e})", file=sys.stderr)
@@ -508,6 +524,7 @@ def main():
             mmr=True,
             mmr_lambda=MMR_LAMBDA,
             db_path=DB_PATH,
+            query_vec=query_vec,
         )
     except Exception as e:
         print(f"[user_prompt_submit] transcript recall failed ({e})", file=sys.stderr)

@@ -39,6 +39,7 @@ import os
 import re
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -61,7 +62,13 @@ def _get_openai():
 DEFAULT_MODEL = "nomic-embed-text"
 DEFAULT_DIMS = 768
 DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1"
-BATCH_SIZE = 64      # conservative batch keeps local Ollama responsive
+BATCH_SIZE = 64      # texts per request to a server on another machine
+
+# A server on this machine handles one request at a time, and the prompt hook needs it too. So
+# indexing sends it small requests and rests in between, for a share of the time the last one took.
+LOCAL_BATCH_SIZE = 2
+LOCAL_REST_SHARE = 0.1
+LOCAL_REST_MAX = 1.0  # seconds
 
 # For a server on this machine: the openai client's own defaults, so a busy or slow
 # Ollama gets as long as it always did. Seconds; one wait before each retry.
@@ -248,6 +255,7 @@ class Embedder:
             or "ollama"
         )
         self._client = None
+        self._rest_until = 0.0  # time.monotonic() before which embed_batch sends nothing
         # Lossy-operation counters. Read (and reset) by callers like
         # session_end.py so a silently-truncated or dropped chunk is never
         # invisible the way the month-long failure was.
@@ -268,6 +276,29 @@ class Embedder:
             return [0.0] * DEFAULT_DIMS
         client = self._client_or_init()
         return self._embed_one_safe(client, clean)
+
+    def embed_within(self, text: str, seconds: float) -> list[float]:
+        """embed() for a caller that can't wait: after `seconds` in all, retries included, it
+        returns the zero vector of a failed embed. The request is left behind in a daemon thread,
+        which ends with the process, so this is for a short-lived process like the prompt hook."""
+        done: list = []
+
+        def work():
+            try:
+                done.append(self.embed(text))
+            except Exception as e:
+                done.append(e)
+
+        thread = threading.Thread(target=work, name="embed_within", daemon=True)
+        thread.start()
+        thread.join(seconds)
+        if not done:
+            self.stats["failed"] += 1
+            print_stderr(f"[embedder] no answer within {seconds:g} s; using zero vector")
+            return [0.0] * DEFAULT_DIMS
+        if isinstance(done[0], Exception):
+            raise done[0]
+        return done[0]
 
     def _embed_one_safe(self, client, text: str) -> list[float]:
         """Embed one already-scrubbed string, guaranteeing no exception escapes.
@@ -313,22 +344,31 @@ class Embedder:
         Each input is scrubbed and capped to SAFE_INPUT_CHARS, so one oversized
         item can no longer 400 the whole request. If a batch call fails anyway,
         fall back to per-item embedding so a single bad item can never drop the
-        other 63 — the all-or-nothing failure that silently lost a month of
+        rest — the all-or-nothing failure that silently lost a month of
         transcript texture.
+
+        A server on this machine gets smaller requests with a rest between them,
+        also across calls, so a prompt's own embed never waits behind a long one.
         """
         if not texts:
             return []
         client = self._client_or_init()
         out: list[list[float]] = []
-        for i in range(0, len(texts), BATCH_SIZE):
+        local = _is_local(self.base_url)
+        size = LOCAL_BATCH_SIZE if local else BATCH_SIZE
+        for i in range(0, len(texts), size):
             batch: list[str] = []
-            for t in texts[i : i + BATCH_SIZE]:
+            for t in texts[i : i + size]:
                 c = scrub(no_lone_surrogates(t)) if t else ""
                 c = c if c else " "
                 if len(c) > SAFE_INPUT_CHARS:
                     c = c[:SAFE_INPUT_CHARS]
                     self.stats["truncated"] += 1
                 batch.append(c)
+            started = time.monotonic()
+            if started < self._rest_until:
+                time.sleep(self._rest_until - started)
+                started = time.monotonic()
             try:
                 resp = client.embeddings.create(model=self.model, input=batch)
                 out.extend(self._counted([item.embedding for item in resp.data]))
@@ -337,6 +377,9 @@ class Embedder:
                              f"retrying per-item")
                 for c in batch:
                     out.append(self._embed_one_safe(client, c))
+            if local:
+                now = time.monotonic()
+                self._rest_until = now + min(LOCAL_REST_MAX, LOCAL_REST_SHARE * (now - started))
         return out
 
 def is_failed_vector(vec) -> bool:
