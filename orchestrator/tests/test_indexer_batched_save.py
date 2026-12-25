@@ -9,6 +9,7 @@ split into several chunks is saved whole or not at all.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 from pathlib import Path
@@ -249,3 +250,11 @@ def test_a_shorter_transcript_still_replaces_what_was_stored(I, transcript):
     transcript.write_text("new 1\nnew 2\nnew 3", encoding="utf-8", newline="\n")
     I.Indexer(store, FakeEmbedder()).index_transcript(transcript)
     assert [c.text for c in store.rows] == ["new 1", "new 2", "new 3"]
+
+
+def test_the_progress_line_on_a_closed_stderr_does_not_end_a_run(I, transcript, monkeypatch):
+    """A stream that was closed in this process raises ValueError, not OSError."""
+    stream = io.StringIO()
+    stream.close()
+    monkeypatch.setattr(sys, "stderr", stream)
+    assert I.Indexer(FakeStore(), FakeEmbedder()).index_transcript(transcript) == 45

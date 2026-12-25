@@ -72,6 +72,9 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   run ended at a batch whose end failed, so the last chunk of a long turn that filled a batch, or a
   whole batch, stopped every run at the same place. They are now carried into the next batch.
   Thanks to @poncema4 for this fix.
+- **The progress line can't end an index run** (`orchestrator/hooks/indexer.py`). It raised once the
+  reader of the pipe was gone, right after the first saved batch.
+  Thanks to @poncema4 for this fix.
 - **MS4CC installs on Windows (Git Bash).** `install.sh` stopped at once without `rsync`, which Git for
   Windows doesn't have, and `bootstrap.sh` could not have finished:
   - **Without rsync** the engine folders are mirrored with `cp` and swapped in by renames, so a folder

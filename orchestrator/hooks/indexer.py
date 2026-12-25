@@ -569,8 +569,11 @@ class Indexer:
             if begin > 0 or end < total:
                 elapsed = time.monotonic() - started
                 eta = elapsed / end * (total - end)
-                print(f"[indexer] {label}: {start}/{total} chunks saved "
-                      f"({elapsed:.0f} s, about {eta:.0f} s left)", file=sys.stderr, flush=True)
+                try:
+                    print(f"[indexer] {label}: {start}/{total} chunks saved "
+                          f"({elapsed:.0f} s, about {eta:.0f} s left)", file=sys.stderr, flush=True)
+                except (OSError, ValueError):  # stderr is closed: no reason to stop saving
+                    pass
         return stored
 
     def index_memory_file(self, path: Path) -> int:
