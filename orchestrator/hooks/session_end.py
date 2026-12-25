@@ -191,12 +191,13 @@ def archive_transcript(session_jsonl: Path) -> Path | None:
 def vectorize_transcript(archived_path: Path) -> dict:
     """Chunk, embed, and store the archived transcript in the vector DB.
 
-    Returns {chunks, truncated, failed, error}. `chunks` is the number of new
+    Returns {chunks, truncated, failed, held_back, error}. `chunks` is the number of new
     chunks added, or -1 if the vector stack isn't available. `truncated`/`failed`
     surface lossy embedder operations so a silent drop (the bug that hid a month
-    of transcript-vectorization failures) becomes visible in LOG.md.
+    of transcript-vectorization failures) becomes visible in LOG.md. `held_back` is
+    (chunks, first line) of what the next run has to retry, or None.
     """
-    result = {"chunks": -1, "truncated": 0, "failed": 0, "error": None}
+    result = {"chunks": -1, "truncated": 0, "failed": 0, "held_back": None, "error": None}
     # Lazy-import so the hook works even if deps aren't installed yet.
     try:
         from embedder import Embedder
@@ -218,7 +219,9 @@ def vectorize_transcript(archived_path: Path) -> dict:
         # index_transcript returns 0 for a missing file, which reads as "nothing new".
         if not archived_path.exists():
             raise FileNotFoundError(f"archive is missing: {archived_path}")
-        result["chunks"] = Indexer(store, embedder, verbose=False).index_transcript(archived_path)
+        indexer = Indexer(store, embedder, verbose=False)
+        result["chunks"] = indexer.index_transcript(archived_path)
+        result["held_back"] = indexer.held_back
     except Exception as e:
         print(f"[session_end] Failed to index transcript: {e}", file=sys.stderr)
         result["chunks"] = 0
@@ -610,6 +613,9 @@ def not_indexed(vec: dict, memory_failed: int, memory_errors: list[str]) -> list
         problems.append(f"transcript not indexed: {vec['error']}")
     if vec["failed"]:
         problems.append(f"{vec['failed']} transcript chunk(s) failed to embed")
+    if vec["held_back"]:
+        count, line = vec["held_back"]
+        problems.append(f"{count} transcript chunk(s) from line {line} on held back for the next run")
     if memory_failed:
         problems.append(f"{memory_failed} memory chunk(s) failed to embed")
     return problems + memory_errors
@@ -681,7 +687,7 @@ def main():
         mem_files, mem_chunks, mem_trunc, mem_fail, mem_errors = reindex_changed_memory()
         problems = not_indexed(vec, mem_fail, mem_errors)
     else:
-        vec = {"chunks": -1, "truncated": 0, "failed": 0, "error": None}
+        vec = {"chunks": -1, "truncated": 0, "failed": 0, "held_back": None, "error": None}
         n_chunks = None  # sentinel: deferred to /checkpoint (distinct from -1 "unavailable")
         mem_files = mem_chunks = mem_trunc = mem_fail = 0
         problems = []

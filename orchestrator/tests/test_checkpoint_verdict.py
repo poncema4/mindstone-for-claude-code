@@ -192,6 +192,25 @@ def test_one_transcript_chunk_failed(checkpoint):
     assert_degraded(checkpoint.run(), "1 transcript chunk(s) failed to embed")
 
 
+def test_a_long_last_turn_that_is_held_back_is_named(checkpoint):
+    """Its last chunk always fails, so the whole turn is kept for the next run, every run (#202)."""
+    checkpoint.run()
+    with checkpoint.live.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(said("\n".join(["x" * 1500, "y" * 1500, "POISON " + "z" * 1500])))
+    for _ in range(2):
+        assert_degraded(checkpoint.run(), "3 transcript chunk(s) from line 2 on held back for the next run")
+        assert checkpoint.stored("transcript") == 1
+    assert checkpoint.log().count("3 transcript chunk(s) from line 2 on held back") == 2
+
+
+def test_a_held_back_tail_alone_is_not_ok(checkpoint):
+    """A zero vector that came with a 200 is not in the count of failed embeds."""
+    zeros = ("import embedder\n"
+             "embedder.Embedder.embed_batch = lambda self, texts: "
+             "[[0.0 if 'harbor' in t else 0.1] * 768 for t in texts]")
+    assert_degraded(checkpoint.run(before=zeros), "NOT INDEXED: 1 transcript chunk(s) from line 1 on held back for the next run")
+
+
 # ---------------------------------------------------------------- a memory file was not indexed
 
 def test_one_memory_chunk_failed(checkpoint):

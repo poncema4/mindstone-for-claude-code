@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -523,6 +524,8 @@ class Indexer:
         self.store = store
         self.embedder = embedder
         self.verbose = verbose
+        # What the last index_transcript call left for the next run to retry: (chunks, first line), or None.
+        self.held_back: tuple[int, int] | None = None
 
     def _log(self, msg: str):
         if self.verbose:
@@ -567,6 +570,7 @@ class Indexer:
         If the file is SHORTER than what we've stored (truncated/replaced — should
         never happen for an append-only transcript), rebuild from scratch.
         """
+        self.held_back = None
         if not path.exists():
             return 0
         text = path.read_text(encoding="utf-8")
@@ -579,9 +583,11 @@ class Indexer:
             chunks = chunk_transcript(tail, str(path), start_line_offset=last_embedded)
             if not chunks:
                 return 0
-            chunks, vectors = self._storable(
+            kept, vectors = self._storable(
                 chunks, self.embedder.embed_batch([c.text for c in chunks]))
-            n = self.store.upsert(chunks, vectors)
+            n = self.store.upsert(kept, vectors)
+            if len(kept) < len(chunks):
+                self.held_back = self._next_retry(path, text, kept, last_embedded)
             self._log(f"  indexed transcript (incremental): {path.name} +{n} chunks "
                       f"(from line {last_embedded + 1})")
             return n
@@ -596,11 +602,29 @@ class Indexer:
         if not chunks:
             return 0
         self.store.delete_by_source_path(str(path))
-        chunks, vectors = self._storable(
+        kept, vectors = self._storable(
             chunks, self.embedder.embed_batch([c.text for c in chunks]))
-        n = self.store.upsert(chunks, vectors)
+        n = self.store.upsert(kept, vectors)
+        if len(kept) < len(chunks):
+            self.held_back = self._next_retry(path, text, kept, 0)
         self._log(f"  indexed transcript (full baseline): {path.name} → {n} chunks")
         return n
+
+    def _next_retry(self, path: Path, text: str, kept: list, stored: int) -> tuple[int, int] | None:
+        """(chunks, first line) of what the next run will embed again, or None.
+
+        Found the way that run finds it, from the last stored line. The tail _storable
+        held back isn't enough: a chunk that failed just before it is retried too when
+        nothing of its lines was stored. When another process has the store locked, the last
+        line is taken from this run (`kept`, or `stored` before it): the save is done, and an
+        error here would report it as failed.
+        """
+        try:
+            stored = self.store.max_end_line_for_source(str(path))
+        except sqlite3.Error:
+            stored = max((c.end_line for c in kept), default=stored)
+        chunks = chunk_transcript("\n".join(text.split("\n")[stored:]), str(path), start_line_offset=stored)
+        return (len(chunks), chunks[0].start_line) if chunks else None
 
     def _storable(self, chunks: list, vectors: list) -> tuple[list, list]:
         """Drop failed embeds without moving the resume point past a retryable one.

@@ -117,6 +117,12 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   LOG.md is written and read as UTF-8, and SessionStart still loads a log that holds entries
   written on Windows before that.
   Thanks to @poncema4 for this fix.
+- **`/checkpoint` names the transcript lines it holds back** (#202). When the end of a transcript can't
+  be embedded, those chunks wait for the next run, together with the whole long turn they belong to.
+  If the text itself always fails, that repeats on every run, and the verdict had only the number of
+  failed embeds. It now also says `3 transcript chunk(s) from line 2 on held back for the next run`:
+  exactly what the next run will embed again.
+  Thanks to @poncema4 for this fix.
 - **A failed embed never becomes a match** (#113, part of #111). When the embedder cannot embed
   (an Ollama outage, a rejected input) it returns a zero vector instead of raising, so no hook
   throws. A zero vector sits at similarity exactly 0.500 from every query, which passes the
