@@ -89,6 +89,8 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   or, with two sessions on one install, the other session's archive. It now takes the archive of the
   session that compacted, and the newest session archive only when that one has none.
   `.deferred-embed.log` says which of the two was taken.
+- **A zero vector that came with a 200 counts as a failed embed** (`orchestrator/hooks/embedder.py`)
+  (#203). The chunk wasn't stored, but nothing was counted, and `/checkpoint` said OK.
   Thanks to @poncema4 for this fix.
 - **MS4CC installs on Windows (Git Bash).** `install.sh` stopped at once without `rsync`, which Git for
   Windows doesn't have, and `bootstrap.sh` could not have finished:

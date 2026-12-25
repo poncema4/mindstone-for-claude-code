@@ -24,7 +24,9 @@ ORCH = Path(__file__).resolve().parents[1]
 
 
 class _Embeddings(BaseHTTPRequestHandler):
-    """An OpenAI-style /embeddings endpoint. It refuses any request that contains the word POISON."""
+    """An OpenAI-style /embeddings endpoint. It refuses any request that contains the word POISON, and
+    answers a text that contains ZEROS with 200 and a zero vector, and one that contains NULL without a
+    vector when it isn't the only text."""
 
     def do_POST(self):
         asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["input"]
@@ -32,7 +34,8 @@ class _Embeddings(BaseHTTPRequestHandler):
         refused = any("POISON" in t for t in texts)
         body = {"error": {"message": "refused"}} if refused else {
             "object": "list", "model": "m", "usage": {"prompt_tokens": 0, "total_tokens": 0},
-            "data": [{"object": "embedding", "index": i, "embedding": [0.1] * 768} for i in range(len(texts))]}
+            "data": [{"object": "embedding", "index": i, "embedding": None if "NULL" in t and len(texts) > 1
+                      else [0.0 if "ZEROS" in t else 0.1] * 768} for i, t in enumerate(texts)]}
         data = json.dumps(body).encode()
         self.send_response(403 if refused else 200)
         self.send_header("Content-Type", "application/json")
@@ -258,3 +261,33 @@ def test_session_start_loads_the_log_after_a_failed_checkpoint(checkpoint, older
     assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
     context = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
     assert "Checkpoint FAILED to index" in context and "DEGRADED BOOT" not in context and "feedback_a" in context
+
+
+# ---------------------------------------------------------------- a zero vector with 200
+
+def turns(*words: str) -> str:
+    """One turn per word, each long enough to be a chunk of its own."""
+    return "".join(said(f"{w} " + "filler " * 180) for w in words)
+
+
+def test_a_zero_vector_in_a_200_reply_is_a_failed_chunk(checkpoint):
+    checkpoint.write(checkpoint.live, turns("one", "ZEROS", "three"))
+    assert_degraded(checkpoint.run(), "1 transcript chunk(s) failed to embed")
+    assert checkpoint.stored("transcript") == 2
+
+
+def test_a_zero_vector_in_a_200_reply_to_a_single_text_is_counted(server, monkeypatch):
+    monkeypatch.syspath_prepend(str(ORCH / "hooks"))
+    import embedder
+    e = embedder.Embedder(base_url=server)
+    assert not any(e.embed("ZEROS")) and any(e.embed("a text"))
+    assert e.stats["failed"] == 1
+
+
+def test_a_reply_with_a_missing_vector_keeps_one_vector_per_text(server, monkeypatch):
+    """The batch is sent again text by text, and nothing of the first reply is kept or counted."""
+    monkeypatch.syspath_prepend(str(ORCH / "hooks"))
+    import embedder
+    e = embedder.Embedder(base_url=server)
+    assert [any(v) for v in e.embed_batch(["ZEROS", "NULL", "a text"])] == [False, True, True]
+    assert e.stats["failed"] == 1
